@@ -1,0 +1,8 @@
+numpy>=1.24
+opencv-python>=4.8
+torch>=2.3
+# Stage 1 – segmentation (optional; needed for --seg sam2)
+# pip install "git+https://github.com/facebookresearch/sam2.git"
+# huggingface_hub   # lets SAM 2 download checkpoints via from_pretrained
+# Stage 1 – video inpainting for moving cameras (optional; needed for --plate propainter)
+# git clone https://github.com/sczhou/ProPainter third_party/ProPainter && pip install -r third_party/ProPainter/requirements.txt
