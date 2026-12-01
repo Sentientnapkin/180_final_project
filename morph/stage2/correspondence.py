@@ -172,17 +172,13 @@ def map_human_to_animal(
     animal_rig: AnimalRig,
     alpha: np.ndarray,
     human_facing: str = "left",
-    motion_gain: float = 0.65,
+    motion_gain: float = 0.85,
 ) -> dict[str, np.ndarray]:
     """Map human canonical poses [T, 19, 2] to animal-retargeted targets [T, 19, 2].
 
-    1. Mirrors animal rig horizontally if animal_rig.facing != human_facing.
-    2. Scales animal rig to match the human's median torso length (neck <-> pelvis),
-       anchored at the human's pelvis / ground contact.
-    3. Transfers relative limb swing (normalized by human limb length -> scaled by
-       animal limb length) so the quadruped strides in sync with the runner without
-       leaking upright human proportions.
-    4. Blends human_canon -> animal_driven using phase curve alpha(t).
+    Matches what the human is doing by transferring the human's per-frame limb
+    and head/spine directions onto the animal's bone lengths (scaled to the
+    runner's torso), blended with the canonical animal stance via `motion_gain`.
     """
     T, K, _ = human_canon.shape
     a_ref = animal_rig.as_array().copy()
@@ -200,38 +196,40 @@ def map_human_to_animal(
     a_pelvis = a_ref[_IDX["pelvis"]].copy()
     a_scaled = (a_ref - a_pelvis) * scale  # [K, 2] relative to pelvis
 
-    # Compute mean human limb vectors (relative to root) to extract zero-mean swing deltas
     animal_driven = np.zeros((T, K, 2), dtype=np.float32)
     h_pelvis = human_canon[:, _IDX["pelvis"]]  # [T, 2]
 
-    # Ground-aware vertical anchor: keep animal paws near human's lowest foot y
+    # Ground-aware vertical anchor: keep animal paws planted at the runner's ground line
     h_foot_y = np.maximum(human_canon[:, _IDX["ankle_near"], 1], human_canon[:, _IDX["ankle_far"], 1])
     a_paw_y_rel = max(a_scaled[_IDX["ankle_near"], 1], a_scaled[_IDX["ankle_far"], 1])
-    # Blend between pelvis-centered and ground-anchored y
     anchor = h_pelvis.copy()
-    anchor[:, 1] = 0.5 * h_pelvis[:, 1] + 0.5 * (h_foot_y - a_paw_y_rel)
+    anchor[:, 1] = h_foot_y - a_paw_y_rel
 
     for t in range(T):
         animal_driven[t] = anchor[t] + a_scaled
 
-    # Transfer limb swing deltas (species-normalized)
+    # Direct bone-direction retargeting for limbs: human joint angles * animal bone lengths
     for root, mid, end in _LIMB_CHAINS:
         ri, mi, ei = _IDX[root], _IDX[mid], _IDX[end]
+        a_u_vec = a_scaled[mi] - a_scaled[ri]
+        a_l_vec = a_scaled[ei] - a_scaled[mi]
+        a_u_len = float(np.linalg.norm(a_u_vec))
+        a_l_len = float(np.linalg.norm(a_l_vec))
+
         h_u = human_canon[:, mi] - human_canon[:, ri]
         h_l = human_canon[:, ei] - human_canon[:, mi]
-        h_u_mean = np.median(h_u, axis=0)
-        h_l_mean = np.median(h_l, axis=0)
+        h_u_dir = h_u / np.maximum(np.linalg.norm(h_u, axis=-1, keepdims=True), 1e-4)
+        h_l_dir = h_l / np.maximum(np.linalg.norm(h_l, axis=-1, keepdims=True), 1e-4)
 
-        h_len = max(float(np.median(np.linalg.norm(h_u, axis=-1) + np.linalg.norm(h_l, axis=-1))), 1.0)
-        a_u_len = float(np.linalg.norm(a_scaled[mi] - a_scaled[ri]))
-        a_l_len = float(np.linalg.norm(a_scaled[ei] - a_scaled[mi]))
-        a_len = max(a_u_len + a_l_len, 1.0)
-        ratio = (a_len / h_len) * motion_gain
+        # Blend direction between static animal stance and human's live limb direction
+        u_dir = (1.0 - motion_gain) * (a_u_vec / max(a_u_len, 1e-4)) + motion_gain * h_u_dir
+        l_dir = (1.0 - motion_gain) * (a_l_vec / max(a_l_len, 1e-4)) + motion_gain * h_l_dir
+        u_dir /= np.maximum(np.linalg.norm(u_dir, axis=-1, keepdims=True), 1e-4)
+        l_dir /= np.maximum(np.linalg.norm(l_dir, axis=-1, keepdims=True), 1e-4)
 
-        du = (h_u - h_u_mean) * ratio
-        dl = (h_l - h_l_mean) * ratio
-        animal_driven[:, mi] += du * 0.6
-        animal_driven[:, ei] += (du + dl)
+        root_pos = animal_driven[:, ri]
+        animal_driven[:, mi] = root_pos + u_dir * a_u_len
+        animal_driven[:, ei] = animal_driven[:, mi] + l_dir * a_l_len
 
     a_col = alpha.reshape(T, 1, 1)
     blended = (1.0 - a_col) * human_canon + a_col * animal_driven
