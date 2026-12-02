@@ -59,11 +59,10 @@ def main():
 
     kw = dict(video=video, mask=mask, reference_images=[ref], prompt=args.prompt,
               height=video[0].height, width=video[0].width, num_frames=len(video),
-              num_inference_steps=30, guidance_scale=5.0)
+              num_inference_steps=40, guidance_scale=7.5)
     if args.mode == "sdedit":
         prior = [Image.fromarray(f) for f in iio.imread(os.path.join(args.bundle, "stage5_prior.mp4"))]
         kw["video"] = prior
-        kw["strength"] = args.strength
 
     out = pipe(**kw).frames[0]
     export_to_video(out, args.out, fps=25)
@@ -76,27 +75,31 @@ if __name__ == "__main__":
 
 def build_vace_mask(
     masks: np.ndarray,
-    dilate_px: int = 24,
-    shadow_down_px: int = 35,
+    pad_x: int = 90,
+    pad_y: int = 35,
+    shadow_down_px: int = 40,
     lock_head_frames: int = 10,
     lock_tail_frames: int = 10,
+    anchor_mid_frame: bool = True,
 ) -> np.ndarray:
-    """Build [T, H, W] uint8 Reactive mask (255 = synthesize, 0 = lock original)."""
+    """Build [T, H, W] uint8 wide box Reactive mask (removes human silhouette bias)."""
     T, H, W = masks.shape
     out = np.zeros((T, H, W), dtype=np.uint8)
-    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_px * 2 + 1, dilate_px * 2 + 1))
+    mid = T // 2
 
     for t in range(T):
         if t < lock_head_frames or t >= T - lock_tail_frames:
             continue
-        m = cv2.dilate(masks[t].astype(np.uint8) * 255, k)
-        # Extend downward into ground shadow zone beneath feet
+        if anchor_mid_frame and t == mid:
+            # Lock midpoint frame to our Stage 5 lion anchor so VACE must bridge to it
+            continue
         ys, xs = np.where(masks[t])
         if len(ys) > 0:
-            x0, x1 = max(0, int(xs.min()) - dilate_px), min(W, int(xs.max()) + dilate_px + 60)
-            y0, y1 = max(0, int(ys.max()) - 10), min(H, int(ys.max()) + shadow_down_px)
-            m[y0:y1, x0:x1] = 255
-        out[t] = m
+            x0 = max(0, int(xs.min()) - pad_x)
+            x1 = min(W, int(xs.max()) + pad_x)
+            y0 = max(0, int(ys.min()) - pad_y)
+            y1 = min(H, int(ys.max()) + shadow_down_px)
+            out[t, y0:y1, x0:x1] = 255
     return out
 
 
@@ -131,13 +134,17 @@ def main():
     ref_rgb = np.clip(animal_clean[..., :3] * a + 255.0 * (1.0 - a), 0, 255).astype(np.uint8)
     cv2.imwrite(os.path.join(args.out, "animal_ref.png"), cv2.cvtColor(ref_rgb, cv2.COLOR_RGB2BGR))
 
-    write_video(os.path.join(args.out, "input_video.mp4"), frames, fps)
-    vace_mask = build_vace_mask(masks, lock_head_frames=args.lock_frames, lock_tail_frames=args.lock_frames)
-    write_video(os.path.join(args.out, "vace_mask.mp4"), np.repeat(vace_mask[..., None], 3, axis=-1), fps)
-
-    # Copy Stage 5 prior
     prior, _ = read_video(args.stage5_video, T, None)
     write_video(os.path.join(args.out, "stage5_prior.mp4"), prior, fps)
+
+    # Embed Stage 5 lion anchor at midpoint frame of input_video so VACE bridges to it
+    bridged_in = frames.copy()
+    mid = T // 2
+    bridged_in[mid] = prior[mid]
+    write_video(os.path.join(args.out, "input_video.mp4"), bridged_in, fps)
+
+    vace_mask = build_vace_mask(masks, lock_head_frames=args.lock_frames, lock_tail_frames=args.lock_frames)
+    write_video(os.path.join(args.out, "vace_mask.mp4"), np.repeat(vace_mask[..., None], 3, axis=-1), fps)
 
     alpha_xt = compute_staggered_sequence(alpha, tk, (H, W))
     np.save(os.path.join(args.out, "alpha_xt.npy"), alpha_xt.astype(np.float16))
