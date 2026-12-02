@@ -27,6 +27,7 @@ from morph.stage3.animal_asset import (  # noqa: E402
 )
 from morph.stage3.layers import DEPTH_LAYERS, _LAYER_CTRL_IDX  # noqa: E402
 from morph.stage3.warp import warp_rgba  # noqa: E402
+from morph.stage4 import compute_skeleton_tau, compute_staggered_alpha  # noqa: E402
 from morph.stage5 import ground_and_composite  # noqa: E402
 
 
@@ -36,13 +37,16 @@ def _morph_fg_rgba(
     human_kpts: np.ndarray,
     animal_kpts: np.ndarray,
     target_kpts: np.ndarray,
-    alpha: float,
+    alpha: float | np.ndarray,
     out_shape: tuple[int, int],
     method: str = "mls",
     grid_step: int = 6,
     sdf_width: float = 2.0,
 ) -> np.ndarray:
     H, W = out_shape
+    a_arr = np.asarray(alpha, dtype=np.float32)
+    a_scalar = float(a_arr.mean())
+    a_map = a_arr[..., None] if a_arr.ndim == 2 else a_scalar
     h_canvas = np.zeros((H, W, 4), dtype=np.float32)
     a_canvas = np.zeros((H, W, 4), dtype=np.float32)
 
@@ -66,15 +70,15 @@ def _morph_fg_rgba(
     h_bin = ha_tot[..., 0] > 0.35
     a_bin = aa_tot[..., 0] > 0.35
     if h_bin.any() and a_bin.any():
-        d_morph = (1.0 - alpha) * _mask_sdf(h_bin) + alpha * _mask_sdf(a_bin)
+        d_morph = (1.0 - a_scalar) * _mask_sdf(h_bin) + a_scalar * _mask_sdf(a_bin)
         m_sdf = 1.0 / (1.0 + np.exp(-np.clip(d_morph / max(sdf_width, 0.5), -20.0, 20.0)))
-        m_fur = (1.0 - alpha) * ha_tot[..., 0] + alpha * aa_tot[..., 0]
+        m_fur = (1.0 - a_arr) * ha_tot[..., 0] + a_arr * aa_tot[..., 0]
         m_morph = (0.75 * m_sdf + 0.25 * m_fur)[..., None]
     else:
-        m_morph = (1.0 - alpha) * ha_tot + alpha * aa_tot
+        m_morph = (1.0 - a_map) * ha_tot + a_map * aa_tot
 
-    w_h = (1.0 - alpha) * ha_tot
-    w_a = alpha * aa_tot
+    w_h = (1.0 - a_map) * ha_tot
+    w_a = a_map * aa_tot
     w_sum = w_h + w_a
     fg_rgb = np.where(w_sum > 1e-4, (w_h * h_rgb + w_a * a_rgb) / np.maximum(w_sum, 1e-4), 0.0)
     return np.concatenate([np.clip(fg_rgb, 0, 255), np.clip(m_morph * 255.0, 0, 255)], axis=-1).astype(np.uint8)
@@ -90,6 +94,7 @@ def main():
     ap.add_argument("--max-frames", type=int, default=75)
     ap.add_argument("--method", choices=["mls", "tps"], default="mls")
     ap.add_argument("--grid-step", type=int, default=6)
+    ap.add_argument("--staggered", action="store_true", help="Use Stage 4 geodesic alpha(x,y,t)")
     args = ap.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
@@ -121,7 +126,11 @@ def main():
     out_frames = []
     for t in range(T):
         hl = split_human_layers(frames[t], masks[t], None, hc[t])
-        fg_rgba = _morph_fg_rgba(hl, up_layers, hc[t], ak, tk[t], float(alpha[t]), (H, W), args.method, args.grid_step)
+        a_arg: float | np.ndarray = float(alpha[t])
+        if args.staggered:
+            tau = compute_skeleton_tau(tk[t], (H, W))
+            a_arg = compute_staggered_alpha(float(alpha[t]), tau)
+        fg_rgba = _morph_fg_rgba(hl, up_layers, hc[t], ak, tk[t], a_arg, (H, W), args.method, args.grid_step)
         comp = ground_and_composite(fg_rgba, frames[t], plates[t], masks[t], tk[t], float(alpha[t]), seed=t)
         out_frames.append(comp)
 
