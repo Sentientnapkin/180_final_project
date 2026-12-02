@@ -42,8 +42,7 @@ def main():
     ap.add_argument("--bundle", default=".")
     ap.add_argument("--model", default="Wan-AI/Wan2.1-VACE-1.3B-diffusers")
     ap.add_argument("--prompt", default="A realistic male lion running down a sunlit asphalt road, natural fur motion, cast ground shadow, photorealistic video")
-    ap.add_argument("--mode", choices=["bridge", "sdedit"], default="bridge")
-    ap.add_argument("--strength", type=float, default=0.55, help="SDEdit noise strength")
+    ap.add_argument("--mode", choices=["two_pass", "bridge", "sdedit"], default="two_pass")
     ap.add_argument("--out", default="vace_output.mp4")
     args = ap.parse_args()
 
@@ -51,18 +50,31 @@ def main():
     from diffusers.utils import export_to_video
 
     vae = AutoencoderKLWan.from_pretrained(args.model, subfolder="vae", torch_dtype=torch.float32)
-    pipe = WanVACEPipeline.from_pretrained(args.model, vae=vae, torch_dtype=torch.bfloat16).to("cuda")
+    pipe = WanVACEPipeline.from_pretrained(args.model, vae=vae, torch_dtype=torch.bfloat16)
+    pipe.enable_model_cpu_offload()
 
     video = [Image.fromarray(f) for f in iio.imread(os.path.join(args.bundle, "input_video.mp4"))]
     mask = [Image.fromarray(f).convert("L") for f in iio.imread(os.path.join(args.bundle, "vace_mask.mp4"))]
     ref = Image.open(os.path.join(args.bundle, "animal_ref.png")).convert("RGB")
+    H, W = video[0].height, video[0].width
+
+    if args.mode == "two_pass":
+        # Pass 1: Paint a photorealistic 3D lion on the midpoint road frame (no 2D cutout seams)
+        mid = len(video) // 2
+        white_box = Image.fromarray(np.where(np.array(mask[mid - 1]) > 128, 255, 0).astype(np.uint8))
+        p1 = pipe(
+            video=[video[mid]], mask=[white_box], reference_images=[ref],
+            prompt="A photorealistic male lion striding down a sunlit asphalt road, natural fur, real ground shadow",
+            height=H, width=W, num_frames=1, num_inference_steps=35, guidance_scale=7.5,
+        ).frames[0][0]
+        video[mid] = Image.fromarray((np.asarray(p1) * 255).astype(np.uint8)) if np.asarray(p1).max() <= 1.0 else p1
+        mask[mid] = Image.new("L", (W, H), 0)  # Lock midpoint lion anchor
 
     kw = dict(video=video, mask=mask, reference_images=[ref], prompt=args.prompt,
-              height=video[0].height, width=video[0].width, num_frames=len(video),
+              height=H, width=W, num_frames=len(video),
               num_inference_steps=40, guidance_scale=7.5)
     if args.mode == "sdedit":
-        prior = [Image.fromarray(f) for f in iio.imread(os.path.join(args.bundle, "stage5_prior.mp4"))]
-        kw["video"] = prior
+        kw["video"] = [Image.fromarray(f) for f in iio.imread(os.path.join(args.bundle, "stage5_prior.mp4"))]
 
     out = pipe(**kw).frames[0]
     export_to_video(out, args.out, fps=25)
@@ -73,33 +85,66 @@ if __name__ == "__main__":
 '''
 
 
+def _fractal_noise(H: int, W: int, seed: int = 7) -> np.ndarray:
+    """Multi-scale smooth noise in [0, 1] for organic fur-eruption mask edges."""
+    rng = np.random.default_rng(seed)
+    acc = np.zeros((H, W), dtype=np.float32)
+    for scale, weight in [(48, 0.55), (18, 0.30), (7, 0.15)]:
+        gh, gw = max(2, H // scale), max(2, W // scale)
+        low = rng.random((gh, gw), dtype=np.float32)
+        acc += cv2.resize(low, (W, H), interpolation=cv2.INTER_CUBIC) * weight
+    return np.clip(acc, 0.0, 1.0)
+
+
 def build_vace_mask(
     masks: np.ndarray,
-    pad_x: int = 90,
+    alpha_xt: np.ndarray | None = None,
+    pad_x: int = 95,
     pad_y: int = 35,
     shadow_down_px: int = 40,
     lock_head_frames: int = 10,
     lock_tail_frames: int = 10,
     anchor_mid_frame: bool = True,
 ) -> np.ndarray:
-    """Build [T, H, W] uint8 wide box Reactive mask (removes human silhouette bias)."""
+    """Build [T, H, W] uint8 organic geodesic fur-growth mask for VACE."""
     T, H, W = masks.shape
     out = np.zeros((T, H, W), dtype=np.uint8)
     mid = T // 2
+    noise = _fractal_noise(H, W)
 
     for t in range(T):
         if t < lock_head_frames or t >= T - lock_tail_frames:
             continue
         if anchor_mid_frame and t == mid:
-            # Lock midpoint frame to our Stage 5 lion anchor so VACE must bridge to it
             continue
         ys, xs = np.where(masks[t])
-        if len(ys) > 0:
-            x0 = max(0, int(xs.min()) - pad_x)
-            x1 = min(W, int(xs.max()) + pad_x)
-            y0 = max(0, int(ys.min()) - pad_y)
-            y1 = min(H, int(ys.max()) + shadow_down_px)
-            out[t, y0:y1, x0:x1] = 255
+        if len(ys) == 0:
+            continue
+
+        # Target wide quadruped box
+        x0 = max(0, int(xs.min()) - pad_x)
+        x1 = min(W, int(xs.max()) + pad_x)
+        y0 = max(0, int(ys.min()) - pad_y)
+        y1 = min(H, int(ys.max()) + shadow_down_px)
+        box = np.zeros((H, W), dtype=np.float32)
+        box[y0:y1, x0:x1] = 1.0
+
+        # Distance from runner mask -> 0 inside runner, grows outward to box edge
+        dist_out = cv2.distanceTransform((~masks[t]).astype(np.uint8), cv2.DIST_L2, 3)
+        max_r = float(max(pad_x, shadow_down_px))
+        # Modulate growth radius by Stage 4 geodesic alpha_xt + fractal fur noise
+        if alpha_xt is not None:
+            a_local = alpha_xt[t].astype(np.float32)
+        else:
+            a_local = np.full((H, W), 1.0, dtype=np.float32)
+
+        # Threshold expands organically from runner contour -> full quadruped box
+        reach = max_r * (0.25 + 0.85 * a_local) + 28.0 * (noise - 0.5)
+        m = ((dist_out <= reach) | masks[t]) & (box > 0.5)
+        # Ensure ground shadow band below feet is included when alpha > 0.3
+        if a_local.mean() > 0.3:
+            m[max(0, int(ys.max()) - 10):y1, x0:x1] = True
+        out[t] = np.where(m, 255, 0).astype(np.uint8)
     return out
 
 
@@ -143,11 +188,13 @@ def main():
     bridged_in[mid] = prior[mid]
     write_video(os.path.join(args.out, "input_video.mp4"), bridged_in, fps)
 
-    vace_mask = build_vace_mask(masks, lock_head_frames=args.lock_frames, lock_tail_frames=args.lock_frames)
-    write_video(os.path.join(args.out, "vace_mask.mp4"), np.repeat(vace_mask[..., None], 3, axis=-1), fps)
-
     alpha_xt = compute_staggered_sequence(alpha, tk, (H, W))
     np.save(os.path.join(args.out, "alpha_xt.npy"), alpha_xt.astype(np.float16))
+
+    vace_mask = build_vace_mask(
+        masks, alpha_xt=alpha_xt, lock_head_frames=args.lock_frames, lock_tail_frames=args.lock_frames
+    )
+    write_video(os.path.join(args.out, "vace_mask.mp4"), np.repeat(vace_mask[..., None], 3, axis=-1), fps)
 
     with open(os.path.join(args.out, "run_vace_cloud.py"), "w") as f:
         f.write(CLOUD_RUNNER)
