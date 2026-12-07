@@ -1,0 +1,14 @@
+-r requirements.txt
+# Install matching CUDA builds of torch and torchvision for the host first.
+torchvision>=0.21
+diffusers==0.41.0
+transformers==5.5.3
+accelerate==1.13.0
+huggingface-hub>=1.32,<2
+peft==0.21.3
+imageio>=2.37
+imageio-ffmpeg>=0.6
+lpips==0.1.4
+scipy>=1.11
+tiktoken>=0.9
+ftfy>=6.3

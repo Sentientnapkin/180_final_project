@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Morph repair study CLI responses",
+  "oneOf": [
+    {"$ref": "#/$defs/edit_mask"},
+    {"$ref": "#/$defs/render"},
+    {"$ref": "#/$defs/eval_clip"},
+    {"$ref": "#/$defs/error"}
+  ],
+  "$defs": {
+    "edit_mask": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bundle", "frames", "masked_ratio"],
+      "properties": {
+        "bundle": {"type": "string", "minLength": 1},
+        "frames": {"const": 49},
+        "masked_ratio": {"type": "number", "minimum": 0, "maximum": 1}
+      }
+    },
+    "render": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["run_id", "mp4", "sec", "vram_gb"],
+      "properties": {
+        "run_id": {"type": "string", "minLength": 1},
+        "mp4": {"type": "string", "minLength": 1},
+        "sec": {"type": "number", "minimum": 0},
+        "vram_gb": {"type": "number", "minimum": 0}
+      }
+    },
+    "eval_clip": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["run_id", "gates", "max_jump_f", "s_quant", "grid"],
+      "properties": {
+        "run_id": {"type": "string", "minLength": 1},
+        "gates": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["fmt", "end", "mid", "cut"],
+          "properties": {
+            "fmt": {"$ref": "#/$defs/gate"},
+            "end": {"$ref": "#/$defs/gate"},
+            "mid": {"$ref": "#/$defs/gate"},
+            "cut": {"$ref": "#/$defs/gate"}
+          }
+        },
+        "max_jump_f": {"type": ["integer", "null"], "minimum": 0, "maximum": 48},
+        "s_quant": {"type": ["number", "null"]},
+        "grid": {"type": ["string", "null"], "minLength": 1}
+      }
+    },
+    "gate": {"type": "integer", "enum": [0, 1]},
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error"],
+      "properties": {
+        "error": {"type": "string", "minLength": 1}
+      }
+    }
+  }
+}
