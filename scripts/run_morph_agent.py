@@ -4,13 +4,14 @@
 import argparse
 from base64 import b64encode
 import json
+import math
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 
-from morph_study_contract import FRAMES
+from morph_study_contract import ENDPOINT_LOCKS, FRAMES
 
 SCRIPTS = Path(__file__).resolve().parent
 DIRECTIVES = """Improve cross-species transitions by reducing double limbs, detached appendages and seam halos.
@@ -57,6 +58,18 @@ def patch_flags(patch):
     checked_range(patch["frame_range"])
     if "mid_lock" in patch:
         checked_range(patch["mid_lock"])
+        first, last = map(int, patch["mid_lock"].split(":"))
+        if first <= ENDPOINT_LOCKS[0][1] or last >= ENDPOINT_LOCKS[1][0]:
+            raise ValueError("mid_lock must not overlap the endpoint locks")
+    if "dilate_px" in patch and not re.fullmatch(r"[0-9]+", str(patch["dilate_px"])):
+        raise ValueError("dilate_px must be a nonnegative integer")
+    if "wave_speed" in patch:
+        try:
+            speed = float(patch["wave_speed"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("wave_speed must be a nonnegative finite number") from exc
+        if not math.isfinite(speed) or speed < 0:
+            raise ValueError("wave_speed must be a nonnegative finite number")
     return [word for key, value in patch.items() for word in (f"--{key}", str(value))]
 
 
@@ -82,22 +95,46 @@ def run_arm(args, system, out_dir):
                 }
                 for record in trajectory
             ]
-            reply = invoke([sys.executable, str(args.policy)], [], log, {
+            request = {
                 "system": system, "turn": turn, "task": args.task,
                 "observations": observations,
                 "images": [image_data(evaluation["grid"])] if visible else [],
-            })
-            usage = reply["usage"]
+            }
+            for attempt in range(3):
+                reply = invoke(
+                    [sys.executable, str(args.policy)], [], log, request,
+                    env={**os.environ, "CUDA_VISIBLE_DEVICES": str(args.gpu)},
+                )
+                for key, value in reply["usage"].items():
+                    if key in ("input_tokens", "output_tokens", "total_tokens"):
+                        usage[key] = usage.get(key, 0) + value
+                    else:
+                        usage[key] = value
+                usage["attempts"] = attempt + 1
+                if reply.get("action") == "keep" and turn == 3:
+                    break
+                try:
+                    if reply.get("action") != "patch" or not isinstance(reply.get("patch"), dict):
+                        raise ValueError("expected a patch object")
+                    patch = reply["patch"]
+                    for key in ("frame_range", "mid_lock"):
+                        value = patch.get(key)
+                        if isinstance(value, list) and len(value) == 2 and all(type(x) is int for x in value):
+                            patch[key] = f"{value[0]}:{value[1]}"
+                    patch_flags(patch)
+                    break
+                except ValueError as exc:
+                    with log.open("a", encoding="utf-8") as notes:
+                        notes.write(f"Invalid policy response: {reply!r}; {exc}\n")
+                    request["validation_error"] = str(exc) + "; allowed patch keys: frame_range, region, dilate_px, wave_speed, mid_lock. Return a corrected response."
+            else:
+                raise ValueError("policy failed to provide a valid patch after three attempts")
             if reply["action"] == "keep" and turn == 3:
                 trajectory.append({"turn": turn, "action": "keep", "usage": usage})
                 break
             if reply["action"] != "patch":
                 raise ValueError("expected a patch")
             patch = reply["patch"]
-            for key in ("frame_range", "mid_lock"):
-                value = patch.get(key)
-                if isinstance(value, list) and len(value) == 2 and all(type(x) is int for x in value):
-                    patch[key] = f"{value[0]}:{value[1]}"
 
         bundle = out_dir / f"turn{turn}.npz"
         output = out_dir / f"turn{turn}.mp4"

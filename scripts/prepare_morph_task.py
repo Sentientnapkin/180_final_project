@@ -82,6 +82,11 @@ def main():
     union = human | foreground | animal_mask
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (65, 65))
     background = np.stack([~cv2.dilate(mask.astype(np.uint8), kernel).astype(bool) for mask in union])
+    # Pixels outside the dilated actor union are observed background. Preserve
+    # their per-frame motion instead of using a potentially misregistered plate.
+    resized_source = resize_frames(source, indices)
+    clean_plate = aligned_video(args.stage1 / "plate", indices, count)
+    clean_plate[background] = resized_source[background]
     if args.geodesic_alpha:
         alpha = np.load(args.geodesic_alpha, allow_pickle=False)
         if alpha.ndim != 3 or len(alpha) != count:
@@ -93,9 +98,9 @@ def main():
     output = Path(__file__).resolve().parents[1] / "data" / "study" / args.task / "task.npz"
     write_npz(
         output,
-        source=resize_frames(source, indices),
+        source=resized_source,
         anchor=aligned_video(args.anchor, indices, count),
-        clean_plate=aligned_video(args.stage1 / "plate", indices, count),
+        clean_plate=clean_plate,
         background=background,
         prompt=args.prompt,
         animal=args.animal,

@@ -123,6 +123,8 @@ def main():
     ap.add_argument("--track-backend", choices=["auto", "cotracker", "raft", "klt"], default="auto")
     ap.add_argument("--num-points", type=int, default=256)
     ap.add_argument("--pose-backend", choices=["auto", "keypointrcnn", "heuristic"], default="auto")
+    ap.add_argument("--human-facing", choices=["auto", "left", "right"], default="auto",
+                    help="Override the runner's screen direction when the pose estimate is ambiguous.")
     ap.add_argument("--smooth-window", type=int, default=5)
 
     ap.add_argument("--animal", help="Path to single animal reference image")
@@ -174,7 +176,7 @@ def main():
         frames, masks, backend=args.pose_backend, device=args.device, smooth_window=args.smooth_window
     )
     pose.save(os.path.join(args.out, "human_pose.npz"))
-    human_canon, facing = coco_to_canonical(pose.keypoints, facing="auto")
+    human_canon, facing = coco_to_canonical(pose.keypoints, facing=args.human_facing)
     metrics = posture_metrics(human_canon, pose.scores)
     print(f"[stage2] pose ({pose.backend}), facing={facing}, mean conf={pose.scores.mean():.2f}")
 
@@ -189,12 +191,14 @@ def main():
         if not args.animal:
             ap.error("--pick-rig needs --animal")
         rig = pick_animal_rig(args.animal, facing=args.animal_facing)
-        save_animal_rig(args.animal_rig or os.path.join(args.out, "animal_rig.json"), rig)
+        if args.animal_rig:
+            save_animal_rig(args.animal_rig, rig)
     elif args.animal_rig:
         rig = load_animal_rig(args.animal_rig)
 
     corr = None
     if rig is not None:
+        save_animal_rig(os.path.join(args.out, "animal_rig.json"), rig)
         corr = map_human_to_animal(human_canon, rig, alpha, human_facing=facing)
         np.savez_compressed(os.path.join(args.out, "correspondence.npz"), **corr)
         print(f"[stage2] mapped human -> animal ({rig.facing}, scale={corr['scale'][0]:.3f})")

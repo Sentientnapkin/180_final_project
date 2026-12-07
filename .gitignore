@@ -5,3 +5,4 @@ data/
 outputs/
 checkpoints/
 third_party/
+data-gym-cache/
