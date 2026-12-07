@@ -106,23 +106,21 @@ Saved state is in `dev/clean-round/agents/`, `dev/agents_retry/` and `transfer-r
 Run from the checkout root. The archive runtime has Diffusers 0.41, CUDA PyTorch, transformers, SAM 2 and the cached Wan, CLIP, DINOv2 and Qwen models. Pin each GPU job to a distinct free device. The validation runtime is the archive venv, not system Python or the OpenCV-only environment. Keep temp and cache writes off the full root filesystem.
 
 ```bash
-archive=/mnt/archive/morph-study-180-project
-replacement="$archive/replacement"
-rt="$archive/runtime/bin/python"
-export HF_HOME="$archive/hf" HF_HUB_OFFLINE=1 OMP_NUM_THREADS=4
-export TORCH_HOME=/data/backups/rganapa/Sebastian/.cache/torch
-export TMPDIR="$replacement/runtime-tmp"
-export TIKTOKEN_CACHE_DIR="$replacement/tiktoken-cache"
-export CUDA_CACHE_PATH="$TMPDIR/cuda" TRITON_CACHE_DIR="$TMPDIR/triton"
+# Per-GPU env: CUDA_VISIBLE_DEVICES, RT, HF_HOME (offline), and a private
+# TMPDIR / CUDA_CACHE_PATH / TRITON_CACHE_DIR under $WORK_ROOT/.cache/gpu_<id>.
+# Source once per job; never share TMPDIR or Triton caches across GPUs.
+source scripts/env_gpu.sh 6
+replacement="$ARCHIVE_ROOT/replacement"
 
 # Example. Reuse the output directory to resume the existing trajectory.
-"$rt" scripts/run_morph_agent.py \
+# --gpu is the physical id (scripts re-set CUDA_VISIBLE_DEVICES), so match env_gpu.sh.
+"$RT" scripts/run_morph_agent.py \
   --task replacement-panther-aligned --gpu 6 --seed 0 \
   --out_dir "$replacement/transfer-round/panther/agents" \
   --policy scripts/morph_policy_local.py --skill skills/morph_repair/SKILL.md
 ```
 
-Use a new output directory for any changed task, seed or policy prompt. The saved trajectory resume does not itself verify those inputs. Reuse an existing raw baseline clip and its matching evaluation rather than starting a new render simply to restore the summary. Existing archive helpers are `replacement/finish_transfer.sh`, `replacement/dev/clean-round/finish_dev.sh`, and `replacement/finalize_replacement.py`. Read them before reuse because their wait logic and paths refer to this host. The gait helpers are in `replacement/dev/gait-round/`: `build_gait.py`, `render_gait.sh`, and `compare_gait.py`.
+Use a new output directory for any changed task, seed or policy prompt. `run_morph_agent.py` writes `run_manifest.json` (task, seed, skill SHA-256, steps, teacache) in each output directory and refuses to resume on a mismatch or into a directory with outputs but no manifest. Reuse an existing raw baseline clip and its matching evaluation rather than starting a new render simply to restore the summary. Existing archive helpers are `replacement/finish_transfer.sh`, `replacement/dev/clean-round/finish_dev.sh`, and `replacement/finalize_replacement.py`. Read them before reuse because their wait logic and paths refer to this host. The gait helpers are in `replacement/dev/gait-round/`: `build_gait.py`, `render_gait.sh`, and `compare_gait.py`.
 
 Key tracked entry points are `scripts/prepare_morph_task.py`, `edit_mask.py`, `make_morph_keyframe_bundle.py`, `run_vace.py`, `run_flf2v.py`, `eval_clip.py`, `run_morph_agent.py`, `run_morph_tournament.py`, `run_morph_study.py`, and `summarize_morph_study.py`. Later local changes include aligned plate preparation, runner resume and policy validation, the experimental preservation script, and Stage 2's `--human-facing left` override plus saving the rig with Stage 2 outputs. Three CLI contract tests passed via `python -m unittest discover -s tests -p test_morph_study_contract.py`. The initial Stage 3 test run had two pre-existing failures reproduced on the original checkout.
 

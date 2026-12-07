@@ -3,6 +3,7 @@
 
 import argparse
 from base64 import b64encode
+import hashlib
 import json
 import math
 import os
@@ -11,9 +12,10 @@ import re
 import subprocess
 import sys
 
-from morph_study_contract import ENDPOINT_LOCKS, FRAMES
+from morph_study_contract import ENDPOINT_LOCKS, FRAMES, SCORED_STEPS
 
 SCRIPTS = Path(__file__).resolve().parent
+DEFAULT_STEPS = SCORED_STEPS  # run_vace.py study default
 DIRECTIVES = """Improve cross-species transitions by reducing double limbs, detached appendages and seam halos.
 Turn 1 uses the default mask. Turn 2 selects one localized patch. Turn 3 may refine or keep the best prior result.
 Every patch renders from the original task. Respond with JSON containing action "patch" or "keep"
@@ -71,6 +73,53 @@ def patch_flags(patch):
         if not math.isfinite(speed) or speed < 0:
             raise ValueError("wave_speed must be a nonnegative finite number")
     return [word for key, value in patch.items() for word in (f"--{key}", str(value))]
+
+
+MANIFEST_NAME = "run_manifest.json"
+MANIFEST_KEYS = ("task", "seed", "skill_sha256", "steps", "teacache")
+OUTPUT_PATTERNS = ("trajectory.json", "turn*.npz", "turn*.mp4", "agent.log")
+
+
+def expected_manifest(args):
+    return {
+        "task": args.task,
+        "seed": args.seed,
+        "skill_sha256": hashlib.sha256(args.skill.read_bytes()).hexdigest(),
+        "steps": args.steps if args.steps is not None else DEFAULT_STEPS,
+        "teacache": not args.no_teacache,
+    }
+
+
+def guard_out_dir(args):
+    """Refuse to resume or overwrite an output directory made with different inputs."""
+    manifest_path = args.out_dir / MANIFEST_NAME
+    expected = expected_manifest(args)
+    if manifest_path.exists():
+        saved = json.loads(manifest_path.read_text())
+        diffs = [
+            f"{key}: saved={saved.get(key)!r} requested={expected[key]!r}"
+            for key in MANIFEST_KEYS if saved.get(key) != expected[key]
+        ]
+        if diffs:
+            raise SystemExit(
+                f"error: {manifest_path} does not match this run; refusing to resume.\n  "
+                + "\n  ".join(diffs)
+                + "\nUse a new --out_dir for a changed task, seed, skill, steps or teacache setting."
+            )
+        return
+    existing = [
+        path for pattern in OUTPUT_PATTERNS for path in args.out_dir.rglob(pattern)
+    ] if args.out_dir.exists() else []
+    if existing and not args.adopt_existing:
+        raise SystemExit(
+            f"error: {args.out_dir} already holds outputs (e.g. {existing[0]}) but no {MANIFEST_NAME}; "
+            "refusing to resume or overwrite an unverified experiment. Use a new --out_dir, or pass "
+            "--adopt_existing if you have checked these outputs match the requested task, seed and skill."
+        )
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    tmp = manifest_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({**expected, "skill": str(args.skill)}, indent=2) + "\n")
+    tmp.replace(manifest_path)
 
 
 def run_arm(args, system, out_dir):
@@ -144,8 +193,10 @@ def run_arm(args, system, out_dir):
         invoke([sys.executable, str(SCRIPTS / "edit_mask.py")], edit_args, log)
         render_args = [
             "--bundle", str(bundle), "--out_mp4", str(output), "--gpu", str(args.gpu),
-            "--seed", str(args.seed), "--teacache",
+            "--seed", str(args.seed), "--no-teacache" if args.no_teacache else "--teacache",
         ]
+        if args.steps is not None:
+            render_args.extend(["--steps", str(args.steps)])
         render = invoke([sys.executable, str(SCRIPTS / "run_vace.py")], render_args, log)
         evaluation = invoke([sys.executable, str(SCRIPTS / "eval_clip.py")], [
             "--mp4", str(output), "--task", args.task, "--out_dir", str(out_dir),
@@ -169,6 +220,11 @@ def main():
     parser.add_argument("--out_dir", required=True, type=Path)
     parser.add_argument("--policy", required=True, type=Path, help="Executable accepting policy JSON on stdin.")
     parser.add_argument("--skill", type=Path, default=Path("skills/morph_repair/SKILL.md"))
+    parser.add_argument("--steps", type=int, default=None,
+                        help=f"Render steps passed to run_vace.py (default: run_vace default, {DEFAULT_STEPS}).")
+    parser.add_argument("--no_teacache", action="store_true", help="Render without TeaCache (default: TeaCache on).")
+    parser.add_argument("--adopt_existing", action="store_true",
+                        help=f"Write {MANIFEST_NAME} into an existing pre-manifest output directory and resume it.")
     args = parser.parse_args()
     args.policy = args.policy.resolve()
     skill = args.skill.read_text(encoding="utf-8")
@@ -181,7 +237,7 @@ def main():
         for script in ("edit_mask.py", "run_vace.py", "eval_clip.py")
     )
 
-    args.out_dir.mkdir(parents=True, exist_ok=True)
+    guard_out_dir(args)
     results = {}
     for arm, prompt in (("no_skill", system), ("with_skill", system + "\n\n" + skill)):
         results[arm] = run_arm(args, prompt, args.out_dir / arm)
