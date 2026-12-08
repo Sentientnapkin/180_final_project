@@ -3,7 +3,13 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
+
+Facing = Literal["left", "right", "unclear"]
+FACING_DESC = ("which side of the frame the subject faces / moves toward for most of the clip: "
+               "'left', 'right', or 'unclear' (e.g. moving toward or away from the camera)")
 
 
 class Phase(BaseModel):
@@ -19,6 +25,7 @@ class HumanAnalysis(BaseModel):
     setting: str = Field(description="location, background, lighting, weather")
     camera: str = Field(description="framing, angle, camera motion (static, panning, tracking...)")
     direction_of_motion: str = Field(description="e.g. 'left to right, in profile'")
+    facing: Facing = Field(default="unclear", description=FACING_DESC)
     phases: list[Phase] = Field(description="the action broken into consecutive phases with timestamps")
     morph_in_start_s: float = Field(description="best moment to START morphing into the animal, ideally a high-motion moment (e.g. a lean or drop forward)")
     full_animal_s: float = Field(description="when the subject should be fully animal")
@@ -34,7 +41,8 @@ class AnimalAnalysis(BaseModel):
     gait: str = Field(description="how it moves while doing the action: gait name, leg order, spine flex, head carriage")
     action: str = Field(description="what the animal is doing")
     direction_of_motion: str
-    reference_times_s: list[float] = Field(description="2-3 timestamps where the whole animal is visible, sharp, ideally side-on")
+    facing: Facing = Field(default="unclear", description=FACING_DESC + ", during the reference timestamps")
+    reference_times_s: list[float] = Field(description="2-3 timestamps where exactly one animal is visible, whole body, sharp, side-on, ideally doing the same action as the person")
 
 
 class MorphPlan(BaseModel):

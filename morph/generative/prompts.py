@@ -12,10 +12,12 @@ STAGGER = ("the change starts at the head (ears, snout, eyes and fur appearing f
            "spreads down the arms as the hands become front paws, then the legs reshape into "
            "hind legs and the torso and back stretch and grow fur last")
 
-STYLE = ("One continuous, photorealistic shot with no cuts. The transformation is a physical, "
-         "continuous change of shape and texture, like real skin and bone reshaping. No "
-         "cross-dissolve, no fade, no double exposure, no flicker, no extra limbs, no second "
-         "animal or person appearing.")
+STYLE = ("One continuous, photorealistic shot with no cuts. The camera framing and zoom stay "
+         "as in the original and the subject's whole body stays in frame, at the same size, the "
+         "whole time. The transformation is a physical, continuous change of shape and texture, "
+         "like real skin and bone reshaping: there is only ever ONE body on screen. No "
+         "cross-dissolve, no fade, no ghosted or semi-transparent figure, no double exposure, no "
+         "flicker, no extra limbs, no second animal or person appearing.")
 
 
 def _s(x: float) -> str:
@@ -35,6 +37,10 @@ def _clean(h: HumanAnalysis, a: AnimalAnalysis):
     return h, a
 
 
+def _a(word: str) -> str:
+    return ("an " if word[:1].lower() in "aeiou" else "a ") + word
+
+
 def _phases(tl: Timeline, h: HumanAnalysis, a: AnimalAnalysis, stagger: str) -> list[str]:
     sp = a.species
     return [
@@ -43,7 +49,8 @@ def _phases(tl: Timeline, h: HumanAnalysis, a: AnimalAnalysis, stagger: str) -> 
         f"smoothly morphs into the {sp} from the reference images: {stagger}. Their posture "
         f"shifts from upright on two legs to running on all four as the motion continues.",
         f"[{_s(tl.full_animal)}-{_s(tl.morph_out)}s] The subject is now entirely the {sp} "
-        f"({a.appearance}), continuing the same movement the way a {sp} does: {a.gait}.",
+        f"({a.appearance}), {h.direction_of_motion}, facing the same way and keeping the "
+        f"same speed as the person, moving the way {_a(sp)} does: {a.gait}.",
         f"[{_s(tl.morph_out)}-{_s(tl.full_human)}s] Still in motion, the {sp} smoothly morphs "
         f"back into the same person, reversing the transformation: the torso and legs return "
         f"first, the front paws become hands as they rise to an upright posture, and the head "
@@ -62,7 +69,8 @@ def build_edit_prompt(h: HumanAnalysis, a: AnimalAnalysis, tl: Timeline,
         f"only the person; keep the camera ({h.camera}), the background ({h.setting}), the "
         f"lighting, the framing, and the timing and direction of the motion "
         f"({h.direction_of_motion}) the same as the original.",
-        "The attached images show the animal to use; match its appearance exactly.",
+        "The attached images show the animal to use; match its appearance exactly (but not "
+        "its background, pose or speed).",
         *_phases(tl, h, a, stagger),
         STYLE,
         "Keep everything else the same.",

@@ -97,8 +97,8 @@ def pick_sharp_times(path: str, n: int, candidates: list[float] | None = None,
 
 
 def extract_frames(path: str, times: list[float], out_dir: str, prefix: str,
-                   max_side: int = 1024) -> list[str]:
-    """Save JPEG frames at `times`; returns their paths."""
+                   max_side: int = 1024, mirror: bool = False) -> list[str]:
+    """Save JPEG frames at `times` (optionally mirrored left-right); returns their paths."""
     os.makedirs(out_dir, exist_ok=True)
     paths = []
     for k, t in enumerate(times):
@@ -106,8 +106,10 @@ def extract_frames(path: str, times: list[float], out_dir: str, prefix: str,
         s = min(1.0, max_side / max(f.shape[:2]))
         if s < 1:
             f = cv2.resize(f, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
-        p = os.path.join(out_dir, f"{prefix}_{k}_{t:.2f}s.jpg")
-        cv2.imwrite(p, cv2.cvtColor(f, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 92])
+        if mirror:
+            f = f[:, ::-1]
+        p = os.path.join(out_dir, f"{prefix}_{k}_{t:.2f}s{'_mirrored' if mirror else ''}.jpg")
+        cv2.imwrite(p, cv2.cvtColor(np.ascontiguousarray(f), cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 92])
         paths.append(p)
     return paths
 
@@ -121,3 +123,10 @@ def side_by_side(left: str, right: str, dst: str, height: int = 480) -> str:
                     "-map", "[v]", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", dst],
                    check=True)
     return dst
+
+
+def max_timecode(prompt: str) -> float | None:
+    """Largest end time in '[a-bs]' timecodes of a prompt, or None if there are none."""
+    import re
+    ends = [float(m) for m in re.findall(r"\[\s*[\d.]+\s*-\s*([\d.]+)\s*s\s*\]", prompt)]
+    return max(ends) if ends else None

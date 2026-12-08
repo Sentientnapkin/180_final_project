@@ -126,6 +126,55 @@ def test_generation_request_shape_and_save():
             pass
 
 
+def test_file_name_from_uri_variants():
+    f = gemini.file_name_from_uri
+    assert f("https://generativelanguage.googleapis.com/v1beta/files/0ty6np28z18a") == "files/0ty6np28z18a"
+    assert f("https://generativelanguage.googleapis.com/v1beta/files/0ty6np28z18a:download?alt=media") \
+        == "files/0ty6np28z18a"
+    assert f("https://x/download/v1beta/files/ab-c_1?alt=media&key=k") == "files/ab-c_1"
+    assert f("gs://bucket/out.mp4") is None
+
+
+def test_save_falls_back_to_interaction_get():
+    """Files API lookup blows up (as in the real failure) -> re-fetch interaction inline."""
+    c = FakeClient()
+
+    def broken_get(name):
+        raise ValueError("Expecting value: line 1 column 1 (char 0)")
+    c.files.get = broken_get
+    inline = base64.b64encode(b"from-interaction-get").decode()
+    c.interactions.get = lambda iid: SimpleNamespace(
+        id=iid, output_video=SimpleNamespace(uri=None, data=inline))
+    inter = SimpleNamespace(id="int-9", output_video=SimpleNamespace(
+        uri="https://x/v1beta/files/out9:download?alt=media", data=None))
+    with tempfile.TemporaryDirectory() as d:
+        out = gemini.save_output_video(c, inter, os.path.join(d, "o.mp4"))
+        assert open(out, "rb").read() == b"from-interaction-get"
+
+
+def test_max_timecode_and_mirror():
+    from morph.generative.media import max_timecode
+    assert max_timecode("[0-2.6s] a\n[9.6-12s] b") == 12.0
+    assert max_timecode("no codes") is None
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "a.mp4")
+        _make_video(src, seconds=1)
+        a = cv2.imread(extract_frames(src, [0.5], d, "n")[0])
+        b = cv2.imread(extract_frames(src, [0.5], d, "m", mirror=True)[0])
+        assert np.abs(a[:, ::-1].astype(int) - b.astype(int)).mean() < 6   # JPEG noise only
+
+
+def test_prompt_mentions_direction_and_single_body():
+    p = build_edit_prompt(HUMAN, ANIMAL, make_timeline(10, HUMAN))
+    assert "left to right, facing the same way" in p and "ONE body" in p
+
+
+def test_old_plans_without_facing_still_load():
+    d = HUMAN.model_dump()
+    d.pop("facing")
+    assert HumanAnalysis.model_validate(d).facing == "unclear"
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in sorted(globals().items()):

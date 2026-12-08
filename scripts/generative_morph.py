@@ -32,8 +32,8 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from morph.generative import gemini  # noqa: E402
-from morph.generative.media import (extract_frames, pick_sharp_times, probe,  # noqa: E402
-                                    side_by_side, trim_video)
+from morph.generative.media import (extract_frames, max_timecode, pick_sharp_times,  # noqa: E402
+                                    probe, side_by_side, trim_video)
 from morph.generative.plan import MorphPlan, make_timeline  # noqa: E402
 from morph.generative.prompts import build_edit_prompt, build_reference_prompt  # noqa: E402
 
@@ -69,10 +69,15 @@ def cmd_run(args):
         log(f"uploading clips for analysis ({args.analysis_model})")
         human_file = gemini.upload_and_wait(client, human_clip)
         animal_file = gemini.upload_and_wait(client, animal_clip)
-        plan = MorphPlan(
-            human=gemini.analyze_human(client, human_file, dur, args.analysis_model, args.notes_human),
-            animal=gemini.analyze_animal(client, animal_file, adur, args.analysis_model, args.notes_animal))
-        log(f"human: {plan.human.action} | animal: {plan.animal.species}")
+        human = gemini.analyze_human(client, human_file, dur, args.analysis_model, args.notes_human)
+        animal = gemini.analyze_animal(client, animal_file, adur, args.analysis_model,
+                                       args.notes_animal, human_action=human.action)
+        plan = MorphPlan(human=human, animal=animal)
+        log(f"human: {plan.human.action} (facing {plan.human.facing}) | "
+            f"animal: {plan.animal.species} (facing {plan.animal.facing})")
+    if args.plan and abs(plan_duration(args.plan) - dur) > 0.5:
+        sys.exit(f"{args.plan} was made for a {plan_duration(args.plan)}s clip but the human clip is "
+                 f"now {dur}s (did the video or --duration change?). Re-run with --dry-run.")
 
     tl = make_timeline(dur, plan.human, dict(morph_in=args.morph_in, full_animal=args.full_animal,
                                              morph_out=args.morph_out, full_human=args.full_human))
@@ -81,8 +86,23 @@ def cmd_run(args):
     # ---- 3. reference frames -----------------------------------------------------------
     refs_dir = os.path.join(args.out, "refs")
     n = min(args.n_refs, gemini.MAX_REF_IMAGES_PER_SUBJECT)
-    a_times = pick_sharp_times(animal_clip, n, plan.animal.reference_times_s)
-    animal_refs = extract_frames(animal_clip, a_times, refs_dir, "animal")
+    if args.animal_times:
+        a_times = [float(x) for x in args.animal_times.split(",")][:n]
+        log(f"using animal reference times {a_times}")
+    else:
+        a_times = pick_sharp_times(animal_clip, n, plan.animal.reference_times_s)
+    if args.mirror_animal == "auto":
+        known = {plan.human.facing, plan.animal.facing} <= {"left", "right"}
+        mirror = known and plan.human.facing != plan.animal.facing
+    else:
+        mirror = args.mirror_animal == "yes"
+    if mirror:
+        log(f"mirroring animal reference frames (animal faces {plan.animal.facing}, "
+            f"person faces {plan.human.facing})")
+    if os.path.isdir(refs_dir):
+        for old in os.listdir(refs_dir):
+            os.remove(os.path.join(refs_dir, old))
+    animal_refs = extract_frames(animal_clip, a_times, refs_dir, "animal", mirror=mirror)
     human_refs = []
     if args.strategy == "reference":
         h_times = pick_sharp_times(human_clip, n, plan.human.reference_times_s)
@@ -92,6 +112,10 @@ def cmd_run(args):
     if args.prompt_file:
         with open(args.prompt_file) as f:
             prompt = f.read().strip()
+        end = max_timecode(prompt)
+        if end is not None and abs(end - dur) > 0.5:
+            sys.exit(f"{args.prompt_file} has timecodes up to {end:g}s but the clip is {dur}s; "
+                     "fix the timecodes or re-run with --dry-run.")
     else:
         build = build_edit_prompt if args.strategy == "edit" else build_reference_prompt
         prompt = build(plan.human, plan.animal, tl, extra=args.extra_prompt)
@@ -120,13 +144,44 @@ def cmd_run(args):
     log(f"generating with {args.model} ({args.strategy}, {dur}s, {aspect}, {args.resolution})")
     inter = gemini.generate_video(client, parts, dur, aspect, args.resolution, args.task,
                                   model=args.model)
-    out_mp4 = gemini.save_output_video(client, inter, os.path.join(args.out, "morph.mp4"))
-    log(f"saved {out_mp4}")
+    out_mp4 = os.path.join(args.out, "morph.mp4")
+    # record the interaction before downloading, so a failed download can be retried with `fetch`
+    result = dict(interactions=[_record(inter, out_mp4, None)], settings=settings)
+    _write_result(args.out, result)
+    log(f"generated interaction {inter.id}; downloading")
+    gemini.save_output_video(client, inter, out_mp4)
     side_by_side(human_clip, out_mp4, os.path.join(args.out, "compare.mp4"))
-    with open(os.path.join(args.out, "result.json"), "w") as f:
-        json.dump(dict(interactions=[dict(id=inter.id, video=out_mp4, instruction=None)],
-                       settings=settings), f, indent=2)
     log(f"done: {out_mp4} (compare.mp4 = input | output)")
+
+
+def _record(inter, video: str, instruction: str | None) -> dict:
+    ov = getattr(inter, "output_video", None)
+    return dict(id=inter.id, video=video, instruction=instruction,
+                uri=getattr(ov, "uri", None))
+
+
+def _write_result(out_dir: str, result: dict) -> None:
+    with open(os.path.join(out_dir, "result.json"), "w") as f:
+        json.dump(result, f, indent=2)
+
+
+def plan_duration(plan_path: str) -> float:
+    with open(plan_path) as f:
+        return float(json.load(f)["timeline"]["duration"])
+
+
+def cmd_fetch(args):
+    """Re-download a generated video by Files API name or by interaction id."""
+    client = gemini.make_client()
+    dst = args.dst
+    if args.file:
+        name = args.file if args.file.startswith("files/") else gemini.file_name_from_uri(args.file)
+        data = client.files.download(file=name)
+        with open(dst, "wb") as f:
+            f.write(data)
+    else:
+        gemini.save_output_video(client, client.interactions.get(args.interaction), dst)
+    print(f"saved {dst}")
 
 
 def cmd_refine(args):
@@ -140,10 +195,10 @@ def cmd_refine(args):
                                   s["resolution"], previous_interaction_id=last["id"],
                                   model=s["model"])
     k = len(result["interactions"])
-    out_mp4 = gemini.save_output_video(client, inter, os.path.join(args.src, f"morph_refine{k}.mp4"))
-    result["interactions"].append(dict(id=inter.id, video=out_mp4, instruction=args.instruction))
-    with open(path, "w") as f:
-        json.dump(result, f, indent=2)
+    out_mp4 = os.path.join(args.src, f"morph_refine{k}.mp4")
+    result["interactions"].append(_record(inter, out_mp4, args.instruction))
+    _write_result(args.src, result)
+    gemini.save_output_video(client, inter, out_mp4)
     print(f"saved {out_mp4}")
 
 
@@ -173,6 +228,11 @@ def main():
     r.add_argument("--notes-human", default="", help="hints for the human analysis")
     r.add_argument("--notes-animal", default="", help="hints for the animal analysis")
     r.add_argument("--extra-prompt", default="", help="appended to the generated prompt")
+    r.add_argument("--animal-times", help="comma-separated seconds for animal reference frames, "
+                   "e.g. 7.7,11.7,21.2 (overrides the VLM's choice; relative to --animal-start)")
+    r.add_argument("--mirror-animal", choices=["auto", "yes", "no"], default="auto",
+                   help="mirror animal reference frames left-right (auto: when it faces the "
+                        "other way from the person)")
     r.add_argument("--plan", help="reuse plan.json from an earlier run (skips analysis)")
     r.add_argument("--prompt-file", help="use this prompt verbatim instead of building one")
     r.add_argument("--dry-run", action="store_true", help="analyze + write prompt, don't generate")
@@ -182,6 +242,13 @@ def main():
     f.add_argument("--from", dest="src", required=True, help="output dir of a previous run")
     f.add_argument("instruction")
     f.set_defaults(fn=cmd_refine)
+
+    g = sub.add_parser("fetch", help="re-download a generated video (after a failed download)")
+    src = g.add_mutually_exclusive_group(required=True)
+    src.add_argument("--interaction", help="interaction id (see result.json)")
+    src.add_argument("--file", help="Files API name (files/abc123) or URI")
+    g.add_argument("dst", help="output .mp4 path")
+    g.set_defaults(fn=cmd_fetch)
 
     args = ap.parse_args()
     args.fn(args)
