@@ -281,5 +281,24 @@ class CrossAttnBlendTest(unittest.TestCase):
         self.assertEqual(proc.calls, 1)
 
 
+class TestHeroResize(unittest.TestCase):
+    def test_resize_frames_keeps_kinds_and_latent_grid(self):
+        from run_vace_anchored import resize_frames
+        mask = np.zeros((49, 480, 832), np.uint8)
+        mask[:, 100:300, 200:500] = 255
+        r2 = mask == 255
+        rgb = np.full((49, 480, 832, 3), 90, np.uint8)
+        m720, r720 = resize_frames(mask, (1280, 720), "mask"), resize_frames(r2, (1280, 720), "mask")
+        v720 = resize_frames(rgb, (1280, 720), "rgb")
+        self.assertEqual(m720.shape, (49, 720, 1280))
+        self.assertEqual(v720.shape, (49, 720, 1280, 3))
+        self.assertEqual(r720.dtype, bool)
+        self.assertEqual(set(np.unique(m720).tolist()), {0, 255})
+        np.testing.assert_array_equal(m720 == 255, r720)
+        self.assertAlmostEqual(float(r720.mean()), float(r2.mean()), places=2)
+        self.assertEqual(la.latent_region(r720).shape, (la.SLOTS, 90, 160))
+        self.assertIs(resize_frames(rgb, (832, 480), "rgb"), rgb)
+
+
 if __name__ == "__main__":
     unittest.main()

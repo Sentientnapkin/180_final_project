@@ -8,7 +8,8 @@ multistep corrector). One shared noise eps (seeded) is both the initial latent a
 every noised anchor.
 
 Anchors: ``--anchor_h`` (source runner clip; default: the task's source frames) and
-``--anchor_a`` (A_best MP4), both 49 x 832 x 480, VAE-encoded (mode) and normalized with the
+``--anchor_a`` (A_best MP4), both 49 x 832 x 480, resized with every other input to ``--width`` x
+``--height`` (``load_inputs``; 1280x720 for the Wave 4 heroes, a 2.6% horizontal stretch), VAE-encoded (mode) and normalized with the
 VAE's latents_mean / latents_std exactly as the pipeline does for conditioning latents.
 
 Schedule: ``--schedule p_forward | p_roundtrip | p_roundtrip_asym`` (subject clocks in
@@ -81,12 +82,11 @@ def anchoring_settings(args):
             "prompt_h": args.prompt_h, "prompt_a": args.prompt_a, "prompt_override": args.prompt_override}
 
 
-def build_schedule(args, anchor_a_frames, task):
-    """-> (AnchorSchedule, debug dict). ``task`` is the loaded task.npz dict."""
-    import numpy as np
+def build_schedule(args, anchor_a_frames, task, r2):
+    """-> (AnchorSchedule, debug dict). ``task`` is the loaded task.npz dict, ``r2`` the R1+2 pixel mask,
+    all at the render size (see ``load_inputs``)."""
     import latent_anchoring as la
-    with np.load(args.regions) as z:
-        r12 = la.latent_region(z["r2"].astype(bool))
+    r12 = la.latent_region(r2)
     if args.schedule == "p_forward" and args.part_clocks == "none":
         return la.prototype_p_forward(r12, args.max_lambda, args.free_tail, args.gamma_regions), {"r12": r12}
     h_curve, a_curve = la.CURVES[args.schedule]
@@ -179,11 +179,49 @@ def read_clip(path):
     return frames
 
 
+def resize_frames(frames, size, kind):
+    """[N, H, W(, 3)] -> size (w, h). kind 'rgb' = LANCZOS uint8, 'mask' = NEAREST (bool / uint8 kept)."""
+    import cv2
+    import numpy as np
+    if frames.shape[2] == size[0] and frames.shape[1] == size[1]:
+        return frames
+    interp = cv2.INTER_LANCZOS4 if kind == "rgb" else cv2.INTER_NEAREST
+    src = frames.astype(np.uint8)
+    out = np.stack([cv2.resize(f, size, interpolation=interp) for f in src])
+    return out.astype(bool) if frames.dtype == bool else out
+
+
+def load_inputs(args):
+    """Bundle, task (source / clean plate / SAM 2 parts), R1+2, animal anchor and human anchor, all read at
+    the native 832x480 and resized together to --width x --height (RGB LANCZOS, masks NEAREST). The VACE
+    invariant (mask 0 preserve / 255 generate, RGB under 255 == 128) is re-imposed and asserted at the
+    render size."""
+    import numpy as np
+    from morph_study_bundle import read_bundle
+    size = (args.width, args.height)
+    video, mask, metadata = read_bundle(args.bundle)
+    with np.load(args.task, allow_pickle=False) as t:
+        task = {k: t[k] for k in ("source", "clean_plate", "head", "torso", "limbs")}
+    with np.load(args.regions) as z:
+        r2 = z["r2"].astype(bool)
+    anchor_a = read_clip(args.anchor_a)
+    src = read_clip(args.anchor_h) if args.anchor_h else task["source"]
+    video, anchor_a, src = (resize_frames(x, size, "rgb") for x in (video, anchor_a, src))
+    mask, r2 = resize_frames(mask, size, "mask"), resize_frames(r2, size, "mask")
+    task = {k: resize_frames(v, size, "rgb" if v.ndim == 4 else "mask") for k, v in task.items()}
+    video[mask == 255] = 128
+    assert video.shape == (FRAMES, args.height, args.width, 3) and mask.shape == video.shape[:3] == r2.shape
+    assert set(np.unique(mask).tolist()) <= {0, 255}, "mask must be 0 preserve / 255 generate"
+    assert (video[mask == 255] == 128).all(), "RGB under generate mask must be 128"
+    return {"video": video, "mask": mask, "metadata": metadata, "task": task, "r2": r2, "anchor_a": anchor_a,
+            "src": src, "mask_generate_pct": round(100 * float((mask == 255).mean()), 3)}
+
+
 def encode_clip(pipe, frames, device):
     """RGB uint8 [49, H, W, 3] -> normalized latent [1, 16, 13, H/8, W/8] float32 (pipeline convention)."""
     import torch
     from PIL import Image
-    vid = pipe.video_processor.preprocess_video([Image.fromarray(f) for f in frames], HEIGHT, WIDTH)
+    vid = pipe.video_processor.preprocess_video([Image.fromarray(f) for f in frames], frames.shape[1], frames.shape[2])
     vid = vid.to(device=device, dtype=pipe.vae.dtype)
     mean = torch.tensor(pipe.vae.config.latents_mean, device=device, dtype=torch.float32).view(1, -1, 1, 1, 1)
     inv_std = 1.0 / torch.tensor(pipe.vae.config.latents_std, device=device, dtype=torch.float32).view(1, -1, 1, 1, 1)
@@ -200,16 +238,13 @@ def render(args, output):
     from PIL import Image
 
     import latent_anchoring as la
-    from morph_study_bundle import read_bundle
 
-    video, mask, metadata = read_bundle(args.bundle)
-    assert set(np.unique(mask).tolist()) <= {0, 255}, "mask must be 0 preserve / 255 generate"
-    assert (video[mask == 255] == 128).all(), "RGB under generate mask must be 128"
-    with np.load(args.task, allow_pickle=False) as t:
-        task = {k: t[k] for k in ("source", "clean_plate", "head", "torso", "limbs")}
-    anchor_a_frames = read_clip(args.anchor_a)
-    schedule, debug = build_schedule(args, anchor_a_frames, task)
-    src = read_clip(args.anchor_h) if args.anchor_h else task["source"]
+    inp = load_inputs(args)
+    video, mask, metadata, task, src = inp["video"], inp["mask"], inp["metadata"], inp["task"], inp["src"]
+    anchor_a_frames = inp["anchor_a"]
+    print("inputs:", json.dumps({"size": [args.width, args.height], "mask_ok_generate_pct": inp["mask_generate_pct"]}),
+          flush=True)
+    schedule, debug = build_schedule(args, anchor_a_frames, task, inp["r2"])
     write_part_clocks(schedule, debug, src, anchor_a_frames, Path(args.out_mp4).parent / "part_clocks", args.steps)
     print("anchoring:", json.dumps(anchoring_settings(args)), flush=True)
     print("slot profile (step 0):", json.dumps(schedule.slot_profile(0, args.steps)), flush=True)
@@ -233,7 +268,7 @@ def render(args, output):
     z_a = encode_clip(pipe, anchor_a_frames, device)
     pipe.vae.to("cpu")
     torch.cuda.empty_cache()
-    shape = (1, pipe.transformer.config.in_channels, la.SLOTS, HEIGHT // 8, WIDTH // 8)
+    shape = (1, pipe.transformer.config.in_channels, la.SLOTS, args.height // 8, args.width // 8)
     if z_h.shape != shape or z_a.shape != shape:
         raise ValueError(f"anchor latents {tuple(z_h.shape)} / {tuple(z_a.shape)} != {shape}")
     seed = args.seed if args.seed is not None else 0
@@ -243,7 +278,7 @@ def render(args, output):
 
     prompt = args.prompt_override or metadata["prompt"]
     options = {
-        "prompt": prompt, "height": HEIGHT, "width": WIDTH, "num_inference_steps": args.steps,
+        "prompt": prompt, "height": args.height, "width": args.width, "num_inference_steps": args.steps,
         "guidance_scale": args.cfg, "conditioning_scale": args.conditioning_scale,
         "generator": torch.Generator().manual_seed(seed), "output_type": "np",
         "video": [Image.fromarray(f) for f in video], "mask": [Image.fromarray(m) for m in mask],
@@ -269,7 +304,7 @@ def render(args, output):
     print("prompt:", prompt if blend is None else {"h": args.prompt_h, "a": args.prompt_a}, flush=True)
     torch.cuda.reset_peak_memory_stats()
     frames = pipe(**options).frames[0]
-    if frames.shape != (FRAMES, HEIGHT, WIDTH, 3):
+    if frames.shape != (FRAMES, args.height, args.width, 3):
         raise ValueError(f"unexpected output shape {frames.shape}")
     export_to_video(frames, str(output), fps=FPS)
     if blend is not None:
@@ -291,19 +326,17 @@ def main():
         parser.error("anchored renders run without TeaCache")
     if args.reference_image is not None:
         parser.error("Prototype P is reference-free")
-    if (args.width, args.height) != (WIDTH, HEIGHT):
-        parser.error("anchored renders run at 832x480")
+    if abs(args.width / args.height - WIDTH / HEIGHT) > 0.05:
+        parser.error("anchored renders keep the 832x480 aspect (within 5%) at multiples of 16")
     if args.xattn_blend == "j" and not (args.prompt_h and args.prompt_a):
         parser.error("J needs --prompt_h and --prompt_a")
     if args.dry_run:
-        import numpy as np
-        with np.load(args.task, allow_pickle=False) as t:
-            task = {k: t[k] for k in ("source", "clean_plate", "head", "torso", "limbs")}
-        a = read_clip(args.anchor_a)
-        sched, debug = build_schedule(args, a, task)
-        src = read_clip(args.anchor_h) if args.anchor_h else task["source"]
+        inp = load_inputs(args)
+        a, src = inp["anchor_a"], inp["src"]
+        sched, debug = build_schedule(args, a, inp["task"], inp["r2"])
         stats = write_part_clocks(sched, debug, src, a, args.dry_run, args.steps)
-        print(json.dumps({"dry_run": args.dry_run, "slot_profile_step0": sched.slot_profile(0, args.steps),
+        print(json.dumps({"dry_run": args.dry_run, "size": [args.width, args.height],
+                          "mask_ok_generate_pct": inp["mask_generate_pct"], "slot_profile_step0": sched.slot_profile(0, args.steps),
                           "part_core": stats}))
         return 0
     for p in (args.bundle, args.regions, args.anchor_a, args.anchor_h, args.task):
