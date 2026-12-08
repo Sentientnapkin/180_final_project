@@ -3,8 +3,8 @@
 
 Per clip: Region-3 background MSE and LPIPS vs source (R3 = complement of the widest corridor, so every
 variant is scored on the same untouched pixels), endpoint DINOv2-base CLS cosine vs source
-(frames 0-4, 45-48; per-end targets src|abest for transition clips), foreground-cropped CLIP margin  sim("a photo of a <animal>") - sim("a photo
-of a human")  per frame and averaged over the midpoint latent chunks (frames 21-28), peak adjacent
+(first five and last four frames; per-end targets src|abest for transition clips), foreground-cropped CLIP margin  sim("a photo of a <animal>") - sim("a photo
+of a human")  per frame and averaged over the eight midpoint frames, peak adjacent
 LPIPS(alex) jump + frame, a rough generated-foreground centroid offset vs the runner, foreground
 centroid acceleration spikes (+frame), and the % of foreground pixels outside hull(R2) (what an R3-only
 preservation composite would clip), self-flow stability with a motion floor and the centroid
@@ -44,10 +44,12 @@ def read_clip(path):
             break
         frames.append(cv2.cvtColor(f, cv2.COLOR_BGR2RGB))
     cap.release()
+    if not frames:
+        raise ValueError(f"video has no decodable frames: {path}")
     native = frames[0].shape[:2]
     if native != (H, W):
         frames = [cv2.resize(f, (W, H), interpolation=cv2.INTER_CUBIC) for f in frames]
-    return np.stack(frames[:N]), native
+    return np.stack(frames), native
 
 
 FLOW_SIZE = (416, 240)
@@ -150,12 +152,13 @@ def plot_curves(results, path):
             ax.plot(range(len(curve)), curve, color=color, lw=1.2 if ctx else 2, label=name.rstrip(" *"),
                     zorder=1 if ctx else 2)
         ax.axhline(0, color="#666666", lw=0.8)
-        for x0, x1 in ((0, 4), (45, 48)):
+        length = len(series[0][1])
+        for x0, x1 in ((0, 4), (length - 4, length - 1)):
             ax.axvspan(x0, x1, color="#efefef", zorder=0)
-        ax.axvspan(21, 28, color="#f6f6f6", zorder=0)
+        ax.axvspan(length // 2 - 3, length // 2 + 4, color="#f6f6f6", zorder=0)
         ax.set_title(g, fontsize=11, color="#191919", loc="left")
-        ax.set_xlabel("frame (shaded: endpoint windows 0-4 / 45-48, midpoint 21-28)", fontsize=8, color="#666666")
-        ax.set_xlim(0, 48)
+        ax.set_xlabel("frame (shaded: endpoints and midpoint)", fontsize=8, color="#666666")
+        ax.set_xlim(0, length - 1)
         ax.grid(axis="y", color="#e6e6e6", lw=0.6)
         for side in ("top", "right"):
             ax.spines[side].set_visible(False)
@@ -173,6 +176,7 @@ def main():
     p.add_argument("--out")
     p.add_argument("--abest", help="A_best render, the endpoint target for ends marked 'abest'.")
     p.add_argument("--plot", help="Write CLIP-margin curves PNG.")
+    p.add_argument("--transition-windows", help="Inclusive frame windows a:b,c:d (defaults for 49/81 frames).")
     p.add_argument("--plot_only", help="Existing metrics JSON to plot (skips scoring).")
     p.add_argument("clips", nargs="*")
     args = p.parse_args()
@@ -191,7 +195,28 @@ def main():
         runner = z["head"] | z["torso"] | z["limbs"]
     with np.load(args.regions) as z:
         r2, wide = z["r2"], z["wide"]
+    N = len(source)
+    if N < 9 or source.shape != (N, H, W, 3) or plate.shape != source.shape or runner.shape != source.shape[:-1]:
+        p.error("task arrays must be aligned [N,480,832,...], N >= 9")
+    if r2.shape != runner.shape or wide.shape != runner.shape:
+        p.error("region arrays must exactly match task frame count and dimensions")
+    if not np.issubdtype(r2.dtype, np.bool_) or not np.issubdtype(wide.dtype, np.bool_):
+        p.error("region arrays must be boolean")
+    ENDPOINT = list(range(5)) + list(range(N - 4, N))
+    MID = list(range(N // 2 - 3, N // 2 + 5))
+    window_text = args.transition_windows or ({49: "8:22,28:42", 81: "10:36,45:71"}.get(N))
+    if window_text:
+        try:
+            windows = [tuple(map(int, part.split(":"))) for part in window_text.split(",")]
+            if len(windows) != 2 or any(len(w) != 2 or not 0 <= w[0] < w[1] < N for w in windows):
+                raise ValueError()
+        except ValueError:
+            p.error("transition windows must be two inclusive valid ranges a:b,c:d")
+    else:
+        windows = None
     r3 = ~(wide | r2)
+    if not np.any(r3) or np.any(~r2.reshape(N, -1).any(axis=1)) or np.any(~r3.reshape(N, -1).any(axis=1)):
+        p.error("each frame must have nonempty R2 and R3 regions")
     r2_hull = np.stack([hull(r2[f]) for f in range(N)])
     r3_t = torch.from_numpy(r3).to(dev)
     boxes = []
@@ -227,7 +252,10 @@ def main():
 
     targets = {"src": dino_cls(source[ENDPOINT])}
     if args.abest:
-        targets["abest"] = dino_cls(read_clip(args.abest)[0][ENDPOINT])
+        abest = read_clip(args.abest)[0]
+        if len(abest) != N:
+            p.error("abest clip must have the same number of frames as the task")
+        targets["abest"] = dino_cls(abest[ENDPOINT])
     src_t = torch.from_numpy(source).permute(0, 3, 1, 2).float() / 127.5 - 1
     results = {}
     for spec in args.clips:
@@ -263,6 +291,8 @@ def main():
         with torch.inference_mode():
             jumps = lp(px[:-1], px[1:]).flatten().cpu().numpy()
         k = int(np.argmax(jumps))
+        transition_indices = [j for a, b in windows for j in range(max(1, a), b + 1)] if windows else []
+        transition_peak = max(transition_indices, key=lambda j: jumps[j - 1]) if transition_indices else None
         # Rough generated-foreground centroid: pixels inside R2 that differ strongly from the plate.
         dx, cxy, outside, fgm = [], [], [], []
         for f in range(N):
@@ -292,9 +322,12 @@ def main():
             "endpoint_dino_cos_min": round(float(end_cos.min()), 4),
             "endpoint_dino_cos_mean": round(float(end_cos.mean()), 4),
             "clip_margin_mid_21_28": round(float(margin[MID].mean()), 4),
+            "clip_margin_mid": round(float(margin[MID].mean()), 4),
             "clip_margin_curve": [round(float(m), 4) for m in margin],
             "clip_animal_curve": [round(float(m), 4) for m in sim_animal],
             "clip_human_curve": [round(float(m), 4) for m in sim_human],
+            "peak_transition_lpips_jump": round(float(jumps[transition_peak - 1]), 4) if transition_peak is not None else None,
+            "peak_transition_lpips_frame": transition_peak,
             "peak_lpips_jump": round(float(jumps[k]), 4),
             "peak_lpips_frame": k + 1,
             "mean_lpips_jump": round(float(jumps.mean()), 4),
@@ -304,6 +337,7 @@ def main():
             "endpoint_targets": [start_ref, end_ref],
             "endpoint_dino_cos_start_0_4": round(float(end_cos[:5].mean()), 4),
             "endpoint_dino_cos_end_45_48": round(float(end_cos[5:].mean()), 4),
+            "endpoint_dino_cos_end_mean": round(float(end_cos[5:].mean()), 4),
             **accel,
             **flow,
             "fg_spill_outside_r2hull_pct_max": round(float(max(outside)), 2),
@@ -315,6 +349,8 @@ def main():
     meta = {
         "r3_definition": "complement of (R2 U wide corridor) from regions.npz; MSE vs source frames, [0,1] scale",
         "r3_pct": round(100 * float(r3.mean()), 2),
+        "frame_count": N,
+        "transition_windows": windows,
         "endpoint_frames": ENDPOINT,
         "clip_crop": "per-frame bbox of R2",
         "midpoint_frames": MID,
