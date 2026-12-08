@@ -6,7 +6,11 @@ transition, replaces the generated area outside the dilated mascot footprint wit
 (mask -> keep). During the transition window [t0, t1) the human envelope opens progressively from the footprint top
 up to the envelope top. Locked (mask=0) pixels are never touched.
 
-usage: fb_plate_fill.py --shot uw_hl1_81w --src b2 --dst b3 [--t0 30 --t1 46 --margin 14]
+HUMAN -> ANIMAL (reverse=True, psu) shots are mirrored: the bundle / plate / footprint are flipped to one-way role time,
+filled, and flipped back. --j3 NAME writes that J-3way preset (fb_shots.J3_PRESETS, reversed for reverse shots) as the
+dst bundle's j3_oneway.json, so the ramp matches the envelope opening.
+
+usage: fb_plate_fill.py --shot uw_hl1_81w --src b2 --dst b3 [--t0 30 --t1 46 --margin 14] [--j3 slow]
 """
 import argparse
 import json
@@ -19,7 +23,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
-from fb_shots import RENDERS, SHOTS  # noqa: E402
+from fb_shots import J3_PRESETS, RENDERS, SHOTS  # noqa: E402
 
 
 def _rows(m):
@@ -63,10 +67,12 @@ def main():
     ap.add_argument("--t0", type=int, default=30)
     ap.add_argument("--t1", type=int, default=46)
     ap.add_argument("--margin", type=int, default=14)
+    ap.add_argument("--j3", choices=sorted(J3_PRESETS), help="write this J-3way preset into the dst bundle")
     a = ap.parse_args()
     s = SHOTS[a.shot]
-    if s.get("reverse") or s.get("twoway"):
-        sys.exit("fb_plate_fill: only one-way ANIMAL -> HUMAN shots are supported")
+    if s.get("twoway"):
+        sys.exit("fb_plate_fill: only one-way shots are supported")
+    rev = bool(s.get("reverse"))
     d = RENDERS / a.shot
     src, dst = d / "bundles" / a.src, d / "bundles" / a.dst
     if dst.exists():
@@ -78,10 +84,18 @@ def main():
         foot = r["animal_alpha"]
     with np.load(dst / "bundle.npz") as b:
         bd = {k: b[k] for k in b.files}
+    if rev:  # work in one-way role time (animal first), flip back afterwards
+        plate, foot = plate[::-1], foot[::-1]
+        bd["video"], bd["mask"] = bd["video"][::-1].copy(), bd["mask"][::-1].copy()
     stats = fill(bd["video"], bd["mask"], plate, foot, a.t0, a.t1, a.margin)
+    if rev:
+        bd["video"], bd["mask"] = bd["video"][::-1].copy(), bd["mask"][::-1].copy()
+    if a.j3:
+        w = J3_PRESETS[a.j3]
+        (dst / "j3_oneway.json").write_text(json.dumps({"weights": w[::-1] if rev else w}))
     from morph_study_bundle import write_npz
     write_npz(dst / "bundle.npz", **bd)
-    rep = {"src": a.src, "t0": a.t0, "t1": a.t1, "margin": a.margin, "plate_filled_pct": stats}
+    rep = {"src": a.src, "reverse": rev, "j3": a.j3, "t0": a.t0, "t1": a.t1, "margin": a.margin, "plate_filled_pct": stats}
     (dst / "plate_fill.json").write_text(json.dumps(rep))
     print(json.dumps({k: v for k, v in rep.items() if k != "plate_filled_pct"}), "filled% f0/f20/f40:",
           stats[0] if stats else None, stats[20] if len(stats) > 20 else None, stats[40] if len(stats) > 40 else None)

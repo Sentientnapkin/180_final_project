@@ -52,6 +52,15 @@ def key_prompt(shot, k):
         return (f"Inside the masked area add exactly one {desc}, {view} across the green football field in a full "
                 f"four-legged gallop, all four legs visible, paws on the grass. Only the animal: no person, no helmet, "
                 f"no jersey. ")
+    if k == 2 and s.get("oneway81"):
+        return (f"Inside the masked area add {desc}, {view}, REARING UP onto its hind legs: its body "
+                f"tilted upright, its back paws on the grass and its front paws lifted off the ground, its head up. "
+                f"Only the animal: one single animal body, no person, no helmet, no jersey, no rider. ")
+    if k == 3 and s.get("oneway81"):
+        return (f"Inside the masked area add exactly one football player, {view}, upright on two legs mid-stride: "
+                f"{s['kit']}, the whole head and helmet visible with a human face, a short thick {fur} {short} fur "
+                f"ruff around his neck and collar, {fur} fur covering his forearms and hands. Not a {short} head: a "
+                f"human face. One head, one torso, a single body only. ")
     if k == 2:
         return (f"Inside the masked area add exactly one creature caught early in transforming from a {short} into a "
                 f"football player, {view}: a {short} head and {fur} fur, the body rising from all fours onto two legs, "
@@ -190,6 +199,11 @@ SHOTS["uw_hl1_81"]["views"] = {0: UW81_VIEWS[1], **UW81_VIEWS}
 J3_OW81 = ([[0, 0, 1]] * 7 + [[0, 0.15, 0.85], [0, 0.35, 0.65], [0.05, 0.5, 0.45], [0.15, 0.6, 0.25],
                                [0.3, 0.55, 0.15], [0.5, 0.45, 0.05], [0.7, 0.3, 0], [0.85, 0.15, 0], [0.95, 0.05, 0]]
            + [[1, 0, 0]] * 5)
+# slower, earlier ramp to match fb_plate_fill --t0 18 --t1 52 (animal f0-16, transition f17-60, player from f61)
+J3_OW81_SLOW = ([[0, 0, 1]] * 5 + [[0, 0.1, 0.9], [0, 0.25, 0.75], [0, 0.4, 0.6], [0.05, 0.5, 0.45], [0.1, 0.6, 0.3],
+                                    [0.2, 0.6, 0.2], [0.35, 0.55, 0.1], [0.5, 0.45, 0.05], [0.65, 0.35, 0],
+                                    [0.8, 0.2, 0], [0.9, 0.1, 0]] + [[1, 0, 0]] * 5)
+J3_PRESETS = {"ow81": J3_OW81, "slow": J3_OW81_SLOW}
 ENDPOINT_OW81 = ",".join(["0"] * 20 + ["1"])  # one-way fix scaled to 21 slots: anchor only the real (last) slot
 OW81 = dict(oneway81=True, idx=(0, 16, 36, 48, 60, 80), key_frames="0-4,16,36,48,60,76-80", timing="30,62",
             key_top="1,0.85,0.85,0.5", k1_erode_px=12, j3=J3_OW81, endpoint=ENDPOINT_OW81)  # beach R2 winners

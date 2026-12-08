@@ -76,7 +76,7 @@ def cmd_gen(a):
                                        text, seed, a.steps, st)
                 blend = np.rint(raw * soft + plate[f] * (1 - soft)).astype(np.uint8)
                 comp = bkq.composite(blend, src[f], r2[f])
-                tag = f"{base_name}_s{seed}" + ("" if st == 1.0 else f"_st{st}")
+                tag = f"{base_name}{a.tag}_s{seed}" + ("" if st == 1.0 else f"_st{st}")
                 Image.fromarray(comp).save(out / "candidates" / f"k{k}_{tag}.png")
                 tiles.append(bkq.label(comp, f"k{k} f{f} {tag}"))
                 print(json.dumps({"k": k, "frame": f, "tag": tag, "snapshot": snap}), flush=True)
