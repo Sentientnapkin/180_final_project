@@ -56,7 +56,7 @@ def shot_argv(shot, bundle, seed, steps, cs=0.85, weights=None):
     rt = SHOTS[shot].get("twoway")
     wfile = Path(bundle) / ("j3_rt81.json" if rt else "j3_oneway.json")
     if not wfile.exists() or weights:
-        wfile.write_text(json.dumps({"weights": weights or (J3_RT81 if rt else J3_ONEWAY)}))
+        wfile.write_text(json.dumps({"weights": weights or (SHOTS[shot].get("j3", J3_RT81) if rt else J3_ONEWAY)}))
     return ["--bundle", f"{bundle}/bundle.npz", "--regions", f"{bundle}/regions.npz",
             "--task", str(RENDERS / shot / "assets/task.npz"), "--p_mode", "bg_end", "--xattn_blend", "j3",
             "--prompt_h", h, "--prompt_m", m, "--prompt_a", an, "--xattn_weights", str(wfile),

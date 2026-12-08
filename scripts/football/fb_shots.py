@@ -96,16 +96,23 @@ J3_RT81 = [[1, 0, 0], [1, 0, 0], [0.8, 0.2, 0], [0.55, 0.4, 0.05], [0.3, 0.55, 0
            [0.05, 0.4, 0.55], [0, 0.2, 0.8], [0, 0.05, 0.95], [0, 0, 1], [0, 0, 1], [0, 0, 1], [0, 0.1, 0.9],
            [0, 0.3, 0.7], [0.05, 0.5, 0.45], [0.15, 0.6, 0.25], [0.35, 0.55, 0.1], [0.6, 0.4, 0], [0.85, 0.15, 0],
            [1, 0, 0], [1, 0, 0]]
+J3_RT81_LATE = [[1, 0, 0]] * 4 + [[0.8, 0.2, 0], [0.55, 0.4, 0.05], [0.3, 0.55, 0.15], [0.15, 0.55, 0.3],
+                                  [0.05, 0.4, 0.55], [0, 0.15, 0.85], [0, 0, 1], [0, 0, 1], [0, 0, 1], [0, 0.15, 0.85],
+                                  [0, 0.35, 0.65], [0.1, 0.55, 0.35], [0.3, 0.55, 0.15], [0.6, 0.4, 0], [0.85, 0.15, 0],
+                                  [1, 0, 0], [1, 0, 0]]  # morph starts ~f13 (late break-out)
 ENDPOINT_RT81 = ",".join(["1", "1"] + ["0"] * 18 + ["1"])  # slot-11-style fix scaled to 81 f: slots 0-1 + last only
 RT81 = dict(twoway=True, idx=(0, 16, 32, 44, 60, 80), key_frames="0-4,16,32,44,60,76-80", timing="4,30,46,72",
             key_top="0.70,0.85,0.85,0.75", k1_erode_px=12)
 
 
 def rt_shot(animal, team, kit, view, scene, facing, **kw):
-    return dict(RT81, animal=animal, team=team, kit=kit, views={k: view for k in range(5)}, mirror=(), scene=scene,
-                facing=facing, **kw)
+    return {**RT81, "animal": animal, "team": team, "kit": kit, "views": {k: view for k in range(5)}, "mirror": (),
+            "scene": scene, "facing": facing, **kw}
 
 
+UW81_VIEWS = {1: "three-quarter view, running to the right", 2: "side view, head on the right, running to the right",
+              3: "three-quarter front view, running toward the camera",
+              4: "three-quarter rear view, running to the right away from the camera"}
 SHOTS.update({
     "uw_hl1_81": rt_shot("husky", "Washington", "a purple number 1 jersey, gold football pants and a gold helmet",
                          "side view, head on the right, running to the right",
@@ -115,6 +122,20 @@ SHOTS.update({
                           "a navy blue number 15 jersey with gold trim, navy football pants and a gold helmet",
                           "side view, head on the right, running to the right",
                           "a sunny college football field with green turf, white yard lines and a gold end zone",
+                          "right", idx=(0, 24, 36, 48, 62, 80), key_frames="0-4,24,36,48,62,76-80",
+                          timing="12,34,50,72", j3=J3_RT81_LATE),  # carrier in a pile until ~f12
+    "lsu_hl1_81": rt_shot("tiger", "LSU", "a white number 8 jersey with gold trim, gold football pants and a gold helmet",
+                          "side view, head on the right, running to the right",
+                          "a college football field at night under stadium lights, green turf and a crimson end zone",
+                          "right"),
+    "psu_hl1_81": rt_shot("mountain lion", "Penn State",
+                          "a white number 23 jersey with navy numbers, white football pants and a white helmet",
+                          "side view, head on the right, running to the right along the sideline",
+                          "a college football field with green turf, white yard lines and a sideline crowd", "right"),
+    "uga_hl3_81": rt_shot("bulldog", "Georgia",
+                          "a red number 19 jersey, white football pants and a red helmet with a black G",
+                          "three-quarter rear view, running to the right away from the camera",
+                          "a college football field with green turf, white yard lines and a red and white end zone",
                           "right"),
 })
 
@@ -152,3 +173,5 @@ def video_prompts_rt(shot):
            "detached limbs, transparent ghost, pasted cutout, sideways sliding paws, cartoon, mascot costume, "
            "extra players, long red hair, flowing hair, wig")
     return h, m, a, neg
+
+SHOTS["uw_hl1_81"]["views"] = {0: UW81_VIEWS[1], **UW81_VIEWS}
