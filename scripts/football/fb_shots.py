@@ -1,0 +1,78 @@
+"""Per-shot football morph config: mascot, kit, keyframe frames / views, lock groups and J-3way prompts."""
+from pathlib import Path
+
+ROOT = Path("/data/backups/rganapa/Sebastian/morph_runs/football")
+RENDERS = ROOT / "renders"
+
+ANIMAL_TEXT = {  # (long description for edits, short noun, fur words)
+    "husky": ("a photorealistic Siberian husky dog with a thick grey and white coat, pointed ears and a curled bushy tail",
+              "husky", "grey and white"),
+    "golden bear": ("a photorealistic golden-brown grizzly bear with thick fur and a heavy muscular build",
+                    "grizzly bear", "golden-brown"),
+    "tiger": ("a photorealistic Bengal tiger with bright orange fur and bold black stripes", "tiger", "orange striped"),
+    "longhorn": ("a photorealistic Texas longhorn steer with a burnt-orange and white hide and very long, wide, curved "
+                 "horns", "longhorn steer", "burnt-orange"),
+    "mountain lion": ("a photorealistic mountain lion (cougar) with a plain tawny coat and a long tail",
+                      "mountain lion", "tawny"),
+    "bulldog": ("a photorealistic stocky white and brindle English bulldog with a wrinkled face and muscular chest",
+                "bulldog", "white and brindle"),
+}
+
+# views: per key k0..k4 a phrase for the subject's orientation; "mirror" keys are edited on the h-flipped frame
+SHOTS = {
+    "uw_hl1": dict(
+        animal="husky", team="Washington",
+        kit="a purple number 1 jersey, gold football pants and a gold helmet",
+        idx=(0, 10, 20, 28, 36, 48), key_frames="0-4,10,20,28,36,44-48", timing="16,44",
+        views={0: "side view, head on the right, sprinting to the right", 1: "side view, head on the right, sprinting to the right",
+               2: "three-quarter view, running to the right and turning toward the camera",
+               3: "three-quarter front view, running toward the camera", 4: "front view, running toward the camera"},
+        mirror=(), scene="a sunny college football field with green turf, white yard lines and a purple sideline wall",
+        facing="right"),
+}
+
+KEEP = ("Keep the camera, framing, football field turf, yard lines, sideline, crowd and any other player unchanged. "
+        "Bright afternoon sunlight, crisp contact shadow on the grass. Photorealistic broadcast sports photo.")
+
+
+def key_prompt(shot, k):
+    s = SHOTS[shot]
+    desc, short, fur = ANIMAL_TEXT[s["animal"]]
+    view = s["views"][k]
+    if k in (0, 1):
+        return (f"Inside the masked area add exactly one {desc}, {view} across the green football field in a full "
+                f"four-legged gallop, all four legs visible, paws on the grass. Only the animal: no person, no helmet, "
+                f"no jersey. ")
+    if k == 2:
+        return (f"Inside the masked area add exactly one creature caught early in transforming from a {short} into a "
+                f"football player, {view}: a {short} head and {fur} fur, the body rising from all fours onto two legs, "
+                f"{s['kit']} starting to form over the fur. One head, one torso, a single body only. ")
+    if k == 3:
+        return (f"Inside the masked area add exactly one creature halfway between a {short} and a football player, "
+                f"{view}, upright on two legs mid-stride: a {short} head, {fur} fur on the arms and neck, wearing "
+                f"{s['kit']}. One head, one torso, a single body only. ")
+    return (f"Inside the masked area add exactly one football player still finishing his transformation from a "
+            f"{short}, {view}: {s['kit']}, thick {fur} {short} fur still covering his neck, forearms and hands, "
+            f"furry {short} ears poking out from the helmet, cleats mid-stride on the grass. The whole head and "
+            f"helmet are visible. One head, one torso, a single body only. ")
+
+
+def video_prompts(shot):
+    """-> prompt_h, prompt_m, prompt_a, negative for the J-3way render."""
+    s = SHOTS[shot]
+    desc, short, fur = ANIMAL_TEXT[s["animal"]]
+    cam = f"Broadcast sports camera panning to follow the play on {s['scene']}, natural motion blur."
+    h = (f"One single figure only: a {s['team']} football player in {s['kit']} carries the ball, running at full "
+         f"speed. {cam}")
+    m = (f"One single creature only, visibly part {short}: a {short} head and {fur} fur on a football player's body "
+         f"in {s['kit']}, rising from a four-legged gallop onto two legs and running at full speed. {cam}")
+    a = (f"One single animal only: {desc} sprints in a natural four-legged gallop, paws pounding the turf. {cam}")
+    neg = ("two bodies, second animal, person riding an animal, rider, duplicate head, detached limbs, transparent "
+           "ghost, pasted cutout, sideways sliding paws, cartoon, mascot costume, extra players")
+    return h, m, a, neg
+
+
+# 13 latent slots (49 f): slot 0 = f0, slot s = frames 4s-3..4s. Animal through f16, ramp to player by f44.
+J3_ONEWAY = [[0, 0, 1]] * 5 + [[0, 0.3, 0.7], [0.05, 0.55, 0.4], [0.15, 0.6, 0.25], [0.35, 0.55, 0.1],
+                                [0.6, 0.4, 0.0], [0.8, 0.2, 0.0], [0.95, 0.05, 0.0], [1, 0, 0]]
+ENDPOINT_ONEWAY = "0,0,0,0,0,0,0,0,0,0,0,0,1"  # latent-anchor only the last slot (f45-48) to the real frames
