@@ -104,6 +104,17 @@ class ScheduleTest(unittest.TestCase):
                     np.testing.assert_array_equal(human[2:-2, 1:, :], 0)
                     self.assertEqual(len(schedule.slot_profile(step, 40)["H"]), slots)
 
+    def test_endpoint_weights_free_slot_eleven(self):
+        r12 = np.ones((13, 3, 3), np.float32)
+        r12[:, 0, 0] = 0
+        w = [1, 1] + [0] * 9 + [0.5, 1]
+        human = la.endpoint_background_schedule(r12, max_lambda=0.8, endpoint_weights=w).lambdas(0, 40)["H"]
+        np.testing.assert_allclose(human[[0, 1, 12], 1:, :], 0.8)
+        np.testing.assert_allclose(human[11, 1:, :], 0.4)
+        np.testing.assert_allclose(human[:, 0, 0], 0.8)  # Region 3 stays anchored everywhere
+        with self.assertRaises(ValueError):
+            la.endpoint_background_schedule(r12, endpoint_weights=[1] * 12)
+
 
 class GammaTest(unittest.TestCase):
     def test_taper(self):

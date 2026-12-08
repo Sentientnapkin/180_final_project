@@ -366,10 +366,15 @@ def build_bundle(task, regions, progress, keyframes=None, key_frames=None, lion=
             if len(keyframes) != len(groups):
                 raise ValueError("one keyframe image per key group")
             locks = []
-            for rgb, group in zip(keyframes[1:-1], groups[1:-1]):
+            erode = list(key_erode) if np.ndim(key_erode) else [key_erode] * (len(groups) - 2)
+            if len(erode) != len(groups) - 2:
+                raise ValueError("one key_erode size per interior key group")
+            for rgb, group, size in zip(keyframes[1:-1], groups[1:-1], erode):
+                if size <= 0:  # 0 = no lock for this key (frame stays generated)
+                    continue
                 for f in group:
                     fg = animal_fg(rgb[None], plate[f:f + 1], threshold=key_threshold)[0]
-                    keep = cv2.erode(fg.astype(np.uint8), np.ones((key_erode,) * 2, np.uint8)).astype(bool) & env[f]
+                    keep = cv2.erode(fg.astype(np.uint8), np.ones((size,) * 2, np.uint8)).astype(bool) & env[f]
                     if keep.sum() < 128:
                         raise ValueError(f"empty keyframe lock at frame {f}")
                     video[f, keep] = rgb[keep]
@@ -402,6 +407,8 @@ def main(argv=None):
     p.add_argument("--padding", type=int, default=20)
     p.add_argument("--lean", type=float, default=0.25, help="Crouch torso lean (fraction of envelope height).")
     p.add_argument("--prompt", help="Bundle prompt (default: build_beach_bundle roundtrip_single).")
+    p.add_argument("--key-erode", default="7", help="Square erosion (px) of the k1..k4 locks: one size, or one per "
+                   "interior key, e.g. 27,7,7,27 (= k1/k4 eroded ~10 px further inward); 0 = no lock for that key.")
     args = p.parse_args(argv)
     with np.load(args.task, allow_pickle=False) as t:
         task = {k: t[k] for k in t.files if k in ("source", "clean_plate", "head", "torso", "limbs")}
@@ -428,8 +435,9 @@ def main(argv=None):
             lion = cv2.imread(args.lion_mask, cv2.IMREAD_GRAYSCALE) > 127
     keys = [_read_rgb(k, task["source"].shape[1:]) for k in args.keyframes] if args.keyframes else None
     key_frames = args.key_frames or default_key_frames(n)
+    erode = [int(v) for v in args.key_erode.split(",")]
     video, mask, env, report = build_bundle(task, regions, progress, keys, key_frames, lion, args.facing,
-                                            args.padding, args.lean)
+                                            args.padding, args.lean, erode if len(erode) > 1 else erode[0])
     boxes = report.pop("boxes")
     args.out.mkdir(parents=True, exist_ok=True)
     direction = (lambda s: s.replace("to the right", f"to the {args.facing}"))
@@ -439,7 +447,7 @@ def main(argv=None):
                      "organic transition, bright golden rim light, natural motion blur")}
     write_bundle(args.out / "bundle.npz", video, mask, "wave3_5-envelope", args.prompt or direction(PROMPTS["roundtrip_single"]))
     write_npz(args.out / "regions.npz", **{**regions, "corridor": env})
-    settings = {"frames": n, "timing": timing, "key_frames": key_frames, "facing": args.facing,
+    settings = {"frames": n, "timing": timing, "key_frames": key_frames, "key_erode": args.key_erode, "facing": args.facing,
                 "padding": args.padding, "lean": args.lean, "keyframes": [str(k) for k in args.keyframes or []],
                 "progress": np.round(progress, 4).tolist(), "prompts": prompts, "invariants": report,
                 "envelope_params": np.round(boxes["params"], 1).tolist(),

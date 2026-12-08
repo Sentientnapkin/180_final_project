@@ -310,13 +310,23 @@ def prototype_p_forward(r12: np.ndarray, max_lambda: float = SPEC_MAX, free_tail
 
 def endpoint_background_schedule(r12: np.ndarray, max_lambda: float = SPEC_MAX,
                                  free_tail: float = 0.0, gamma_regions: str = "r3",
-                                 free_mode: str = "ramp") -> AnchorSchedule:
-    """Anchor human endpoints and immutable background, leaving other subject cells free."""
+                                 free_mode: str = "ramp", endpoint_weights=None) -> AnchorSchedule:
+    """Anchor human endpoints and immutable background, leaving other subject cells free.
+
+    ``endpoint_weights`` [slots] in [0, 1] scales the whole-frame human term per slot (default: 1 on the
+    first two and last two slots). For 49 f, slots 0-1 = frames 0-4 but slots 11-12 = frames 41-48, so the
+    default also pins f41-44, which are generated (not pixel-locked) in the envelope bundles."""
     r12 = np.asarray(r12, np.float32)
     if r12.ndim != 3 or len(r12) < 5 or not np.all((r12 >= 0.0) & (r12 <= 1.0)):
         raise ValueError("expected at least five R1+2 slots with values in [0, 1]")
     endpoints = np.zeros(len(r12), np.float32)
-    endpoints[:2] = endpoints[-2:] = SPEC_MAX
+    if endpoint_weights is None:
+        endpoints[:2] = endpoints[-2:] = SPEC_MAX
+    else:
+        w = np.asarray(endpoint_weights, np.float32)
+        if w.shape != (len(r12),) or np.any((w < 0) | (w > 1)):
+            raise ValueError(f"endpoint_weights must be {len(r12)} values in [0, 1]")
+        endpoints = SPEC_MAX * w
     return AnchorSchedule([
         AnchorTerm("H", SPEC_MAX - endpoints, 1.0 - r12, True, "r3_bg"),
         AnchorTerm("H", endpoints, np.ones_like(r12), gamma_regions == "all", "endpoint_human"),

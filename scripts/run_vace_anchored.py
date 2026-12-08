@@ -63,6 +63,9 @@ def build_parser():
     p.add_argument("--p_mode", choices=("schedule", "bg_end"), default="schedule",
                    help="bg_end = BG/end-only P: alias for --schedule p_endpoints (lambda on Region 3 for all "
                         "slots + whole-frame source on endpoint slots 0-1 and the last 2; subject lambda 0 elsewhere).")
+    p.add_argument("--endpoint_weights", help="p_endpoints: comma list, one [0, 1] weight per latent slot for "
+                   "the whole-frame source term (default 1 on the first two and last two slots). 49 f symmetric "
+                   "holds: 1,1,0,0,0,0,0,0,0,0,0,0,1 (frames 0-4 and 45-48 only).")
     p.add_argument("--max_lambda", type=float, default=0.85, help="Peak lambda (spec curves scale with it).")
     p.add_argument("--free_tail", type=float, help="gamma free-tail fraction (0 for p_endpoints, 0.2 otherwise).")
     p.add_argument("--gamma_regions", choices=("r3", "all"), default="r3",
@@ -92,7 +95,8 @@ def anchoring_settings(args):
             "animal_fg_threshold": args.animal_fg_threshold,
             "prompt_h": args.prompt_h, "prompt_a": args.prompt_a, "prompt_m": args.prompt_m,
             "prompt_override": args.prompt_override, "num_frames": args.num_frames,
-            "p_mode": args.p_mode, "xattn_weights": args.xattn_weights}
+            "p_mode": args.p_mode, "xattn_weights": args.xattn_weights,
+            "endpoint_weights": getattr(args, "endpoint_weights", None)}
 
 
 def build_schedule(args, anchor_a_frames, task, r2):
@@ -103,8 +107,10 @@ def build_schedule(args, anchor_a_frames, task, r2):
 
     r12 = la.latent_region(r2)
     if args.schedule == "p_endpoints":
+        spec = getattr(args, "endpoint_weights", None)
+        weights = [float(v) for v in spec.split(",")] if spec else None
         return la.endpoint_background_schedule(r12, args.max_lambda, args.free_tail, args.gamma_regions,
-                                               args.free_mode), {"r12": r12}
+                                               args.free_mode, weights), {"r12": r12}
     if args.schedule == "p_forward" and args.part_clocks == "none" and len(r12) == la.SLOTS:
         return la.prototype_p_forward(r12, args.max_lambda, args.free_tail, args.gamma_regions), {"r12": r12}
     h_curve, a_curve = la.CURVES[args.schedule]

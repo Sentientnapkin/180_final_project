@@ -187,12 +187,16 @@ def compose_anchor(key, source, plate, r3, corridor, feather, composite="corrido
     return restore_background(key[None], source[None], r3[None], feather)[0]
 
 
-def vace_conditions(plate, source, r3, corridor, start, end):
+def vace_conditions(plate, source, r3, corridor, start, end, locked=None):
+    """``locked`` [T] bool: whole-frame source locks (endpoint holds, e.g. source frames 0-4 / 45-48)."""
     guide = np.where(r3[..., None], source, plate).copy()
     generate = corridor.copy()
     generate[[0, -1]] = False
     guide[generate] = GRAY_UINT8
     guide[0], guide[-1] = start, end
+    if locked is not None:
+        generate[locked] = False
+        guide[locked] = source[locked]
     return guide, generate.astype(np.uint8) * GENERATE_MASK
 
 
@@ -325,8 +329,14 @@ def render(args, inputs):
                            args.feather, args.anchor_composite)
             for j, p in ((i, src[0]), (i + 1, src[-1]))
         ]
+        locked = None
+        if args.endpoint_locks:
+            head, tail = args.endpoint_locks
+            locked = (src <= head) | (src >= tail)
+            start = source[src[0]] if src[0] <= head else start
+            end = source[src[-1]] if src[-1] >= tail else end
         if args.mode == "vace":
-            video, mask = vace_conditions(plate[src], source[src], r3[src], corridor[src], start, end)
+            video, mask = vace_conditions(plate[src], source[src], r3[src], corridor[src], start, end, locked)
             conditioning = vace_kwargs(video, mask, args.conditioning_scale)
         else:
             conditioning = {"image": Image.fromarray(start), "last_image": Image.fromarray(end)}
@@ -339,10 +349,15 @@ def render(args, inputs):
         )
         clip = as_rgb(result, length)
         clip[0], clip[-1] = start, end  # exact anchors at the joins
+        if locked is not None:
+            clip[locked] = source[src[locked]]
         parts.append(resample(clip, last - first + 1))
     frames = join(parts)
     if len(frames) != len(timeline):
         raise RuntimeError("stitched length does not match the timeline")
+    if args.endpoint_locks:
+        held = (timeline <= args.endpoint_locks[0]) | (timeline >= args.endpoint_locks[1])
+        frames[held] = source[timeline[held]]
     seams = []
     if args.seam_harmonize:
         if args.mode == "flf2v":
@@ -400,6 +415,9 @@ def main():
     parser.add_argument("--cfg", type=float, default=5.5)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--gpu", type=int, choices=range(8), required=True)
+    parser.add_argument("--endpoint-locks", type=int, nargs=2, metavar=("HEAD", "TAIL"),
+                        help="Hold whole source frames <= HEAD and >= TAIL (e.g. 4 45 = 0-4 and 45-48) in the "
+                             "first / last segments' VACE conditioning and in the output.")
     args = parser.parse_args()
     if args.total_frames is not None and (args.total_frames < 17 or (args.total_frames - 1) % 4):
         parser.error("--total-frames must be 4n+1 >= 17")
