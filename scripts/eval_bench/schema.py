@@ -32,8 +32,10 @@ def _bad(x, thr, above=True):
     return x > thr if above else x < thr
 
 
-def metric_flags(r):
-    """Per-metric failure flags (True = metric says FAIL, False = pass, None = not computable)."""
+def metric_flags(r, t=None):
+    """Per-metric failure flags (True = metric says FAIL, False = pass, None = not computable).
+    t: optional threshold dict overriding T (recalibrate_schema.py); default = the pre-registered strict T."""
+    T = globals()["T"] if t is None else {**globals()["T"], **t}
     f = {}
     f["raw_clip_mag"] = _bad(r.get("raw_magnitude"), T["complete_raw"], above=False)
     f["s_hat_peak"] = _bad(r.get("s_hat_peak"), T["complete_s_hat"], above=False)

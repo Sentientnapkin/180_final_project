@@ -92,6 +92,9 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--ratings", default=str(ROOT / "human_rater/ratings"))
     p.add_argument("--out", default=str(ROOT / "human_rater/agreement.json"))
+    p.add_argument("--results", default=str(ROOT / "exp1_stress_test/exp1_results.json"),
+                   help="metric rows {rows: [{id, cond, flags}]} keyed by the rated clip / item ids")
+    p.add_argument("--vlm", default=str(ROOT / "exp1_stress_test/vlm_pairs.json"))
     a = p.parse_args()
     raters = {f.stem: json.loads(f.read_text()) for f in sorted(Path(a.ratings).glob("rater_*.json"))}
     if not raters:
@@ -110,10 +113,11 @@ def main():
     maj = {c: np.nanmean(r) >= 0.5 for c, r in zip(clips, pf) if np.isfinite(r).any()}
     mean_score = {c: np.nanmean([np.mean(list(raters[n]["rubric"][c]["props"].values())) for n in names
                                  if c in raters[n]["rubric"]]) for c in clips}
-    scores = ROOT / "exp1_stress_test/exp1_results.json"
+    scores = Path(a.results)
     if scores.exists():
         rows = {r["id"]: r for r in json.loads(scores.read_text())["rows"]}
         shared = [c for c in clips if c in rows]
+        res["n_shared_with_metrics"] = len(shared)
         res["kappa_human_vs_schema_pass"] = cohen_kappa([maj[c] for c in shared], [rows[c]["cond"]["Pass"] for c in shared])
         res["per_metric_kappa"] = {m: cohen_kappa([not maj[c] for c in shared], [bool(rows[c]["flags"].get(m)) for c in shared])
                                    for m in rows[shared[0]]["flags"]} if shared else {}
@@ -121,7 +125,7 @@ def main():
             [mean_score[c] for c in shared], [sum(not v for k, v in rows[c]["cond"].items() if k != "Pass") for c in shared])
     hb = {n: human_buckets(list(r.get("pairs", {}).values())) for n, r in raters.items()}
     res["human_pair_buckets"] = {n: dict(Counter(v.values())) for n, v in hb.items()}
-    vlm = ROOT / "exp1_stress_test/vlm_pairs.json"
+    vlm = Path(a.vlm)
     if vlm.exists():
         vb = {f"{x['A']}|{x['B']}": x["bucket"] for x in json.loads(vlm.read_text())["pairs"]}
         vb.update({f"{x['B']}|{x['A']}": {"consistent_A": "consistent_B", "consistent_B": "consistent_A"}.get(x["bucket"], x["bucket"])

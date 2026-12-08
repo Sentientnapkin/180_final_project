@@ -4,6 +4,8 @@
   python3 scripts/eval_bench/serve_rater.py setup     # symlink Exp 1 clips into human_rater/media/clip_XXX.mp4,
                                                      # write 9-frame strips + pairs.json
   python3 scripts/eval_bench/serve_rater.py serve --port 8765
+  python3 scripts/eval_bench/serve_rater.py serve --port 8765 --deck <dir>   # a built deck: <dir>/deck.json (served as
+                                                     # session.json), <dir>/media/item_XXX.mp4, <dir>/strips/item_XXX.jpg
 Tunnel from your laptop:  ssh -N -L 8765:localhost:8765 <user>@<this-host>   then open http://localhost:8765
 
 Ratings are POSTed to /save and written to human_rater/ratings/rater_<id>.json (one file per rater, overwritten
@@ -61,6 +63,9 @@ def setup(n_pairs=12, seed=7):
     print(f"{len(clips)} clips, {len(pairs)} pair trials -> {RATER}")
 
 
+SESSION = "session.json"
+
+
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *a, **k):
         super().__init__(*a, directory=str(RATER), **k)
@@ -77,9 +82,11 @@ class Handler(SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if not re.fullmatch(r"/(session\.json|media/clip_\d{3}\.mp4|strips/clip_\d{3}\.jpg)", self.path):
+        if not re.fullmatch(r"/(session\.json|media/(clip|item)_\d{3}\.mp4|strips/(clip|item)_\d{3}\.jpg)", self.path):
             self.send_error(404)
             return
+        if self.path == "/session.json" and SESSION != "session.json":  # deck mode: deck.json is the session
+            self.path = "/" + SESSION
         super().do_GET()
 
     def do_POST(self):
@@ -108,11 +115,15 @@ def main():
     p.add_argument("cmd", choices=["setup", "serve"])
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--deck", help="serve a built deck directory (deck.json + media/ + strips/) instead of human_rater/")
     a = p.parse_args()
     if a.cmd == "setup":
         setup()
         return
-    if not (RATER / "session.json").exists():
+    global RATER, SESSION
+    if a.deck:
+        RATER, SESSION = Path(a.deck).resolve(), "deck.json"
+    if not (RATER / SESSION).exists():
         sys.exit("run `serve_rater.py setup` first")
     print(f"serving {RATER} on http://{a.host}:{a.port}  (tunnel: ssh -N -L {a.port}:localhost:{a.port} <host>)")
     ThreadingHTTPServer((a.host, a.port), Handler).serve_forever()
