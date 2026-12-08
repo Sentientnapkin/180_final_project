@@ -91,7 +91,7 @@ def cmd_bundle(a):
             "--facing", s["facing"], "--key-erode", a.key_erode]
     if not s.get("twoway"):
         argv += ["--one-way"]
-    elif s.get("k1_erode_px"):
+    if s.get("k1_erode_px"):
         argv += ["--k1-erode-px", str(s["k1_erode_px"])]
     key_top = a.key_top or s.get("key_top", "1,0.85,0.85,0.6")
     if key_top:

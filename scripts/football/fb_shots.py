@@ -78,10 +78,11 @@ def video_prompts(shot):
     move = ("dropping from two legs onto a four-legged gallop" if s.get("reverse")
             else "rising from a four-legged gallop onto two legs")
     m = (f"One single creature only, visibly part {short}: a {short} head and {fur} fur on a football player's body "
-         f"in {s['kit']}, {move} and running at full speed. {cam}")
+         f"in {s['kit']}, {move} and running at full speed, short {fur} fur receding cleanly under the helmet. {cam}")
     a = (f"One single animal only: {desc} sprints in a natural four-legged gallop, paws pounding the turf. {cam}")
     neg = ("two bodies, second animal, person riding an animal, rider, duplicate head, detached limbs, transparent "
-           "ghost, pasted cutout, sideways sliding paws, cartoon, mascot costume, extra players")
+           "ghost, pasted cutout, sideways sliding paws, cartoon, mascot costume, extra players, long red hair, "
+           "flowing hair, wig")
     return h, m, a, neg
 
 
@@ -190,7 +191,7 @@ J3_OW81 = ([[0, 0, 1]] * 7 + [[0, 0.15, 0.85], [0, 0.35, 0.65], [0.05, 0.5, 0.45
            + [[1, 0, 0]] * 5)
 ENDPOINT_OW81 = ",".join(["0"] * 20 + ["1"])  # one-way fix scaled to 21 slots: anchor only the real (last) slot
 OW81 = dict(oneway81=True, idx=(0, 16, 36, 48, 60, 80), key_frames="0-4,16,36,48,60,76-80", timing="30,62",
-            key_top="1,0.85,0.85,0.6", j3=J3_OW81, endpoint=ENDPOINT_OW81)
+            key_top="1,0.85,0.85,0.5", k1_erode_px=12, j3=J3_OW81, endpoint=ENDPOINT_OW81)  # beach R2 winners
 
 
 def ow_shot(animal, team, kit, views, scene, facing, **kw):
