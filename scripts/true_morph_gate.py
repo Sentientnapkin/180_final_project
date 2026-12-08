@@ -18,7 +18,12 @@ Subcommands
 
 Gate (all must hold): single body (visual); >= 8 consecutive progressive-evolution frames (visual);
 peak adjacent LPIPS of the preserved clip < 0.20; preserved R3 MSE < 0.004; endpoint DINOv2 min
-> 0.90; fg spill (raw) < 1 %.
+> 0.90; fg spill (raw) < 1 %; positive animal margin: mean foreground CLIP(animal) - CLIP(human) of the
+preserved clip over the run's animal window > 0. The animal window is the frames of the latent slots
+whose J-3way animal weight is >= 0.5 (slot 0 = frame 0, slot s = frames 4s-3..4s); it defaults to the
+stock J-3way schedule for the clip length (49 f: f17-28), can be set per run with review --animal-window
+a:b or --animal-weights FILE (J-3way JSON rows), and is stored in numeric.json. A no-op human clip
+(no lion ever appears) fails this check regardless of the visual verdict.
 
 Usage
   true_morph_gate.py check-bundle --bundle B.npz --regions R.npz [--locked 0-4,45-48]
@@ -40,7 +45,44 @@ sys.path.insert(0, str(HERE))
 
 DEFAULT_WINDOWS = {49: [(8, 22), (28, 42)], 81: [(10, 36), (45, 71)]}
 THRESH = {"peak_adj_lpips": 0.20, "preserved_r3_mse": 0.004, "endpoint_dino": 0.90, "fg_spill_pct": 1.0,
-          "progressive_frames": 8}
+          "progressive_frames": 8, "animal_clip_margin": 0.0}
+# Stock J-3way schedule (copied from latent_anchoring so the gate stays torch-free; keep in sync).
+_J3_SLOTS, _J3_ANIMAL_RAMP = 13, (4.0, 6.0)
+
+
+def _smoothstep(x):
+    x = np.clip(x, 0.0, 1.0)
+    return x * x * (3.0 - 2.0 * x)
+
+
+def slot_frames(slot):
+    return (0, 0) if slot == 0 else (4 * slot - 3, 4 * slot)
+
+
+def animal_window_from_weights(w_a, threshold=0.5):
+    """Frames [first, last] covered by the latent slots whose animal weight is >= threshold."""
+    slots = np.flatnonzero(np.asarray(w_a, float) >= threshold)
+    if not len(slots):
+        raise ValueError("no slot reaches the animal-weight threshold")
+    return [slot_frames(int(slots[0]))[0], slot_frames(int(slots[-1]))[1]]
+
+
+def default_animal_window(n_frames):
+    """Animal window of the stock J-3way schedule (three_way_slot_weights) for an n-frame clip."""
+    slots = (n_frames - 1) // 4 + 1
+    pos = np.linspace(0.0, _J3_SLOTS - 1.0, slots)
+    d = np.minimum(pos, pos[::-1])
+    a0, a1 = _J3_ANIMAL_RAMP
+    human = 1.0 - _smoothstep((d - 1.0) / 4.0)
+    mid = _smoothstep(1.0 - np.abs(d - 3.5) / 2.5)
+    animal = _smoothstep((d - a0) / (a1 - a0))
+    return animal_window_from_weights(animal / (human + mid + animal))
+
+
+def animal_margin(curve, window):
+    """Mean foreground CLIP(animal) - CLIP(human) over window [a, b] (inclusive)."""
+    a, b = window
+    return float(np.mean(np.asarray(curve, float)[a:b + 1]))
 
 
 def parse_ranges(text):
@@ -148,6 +190,13 @@ def review(args):
         corridor = r["corridor"].astype(bool) if "corridor" in r.files else (r2 | wide)
     n = len(source)
     windows = parse_windows(args.windows, n)
+    if args.animal_window:
+        animal_window = [int(x) for x in args.animal_window.split(":")]
+    elif args.animal_weights:
+        from latent_anchoring import load_slot_weights
+        animal_window = animal_window_from_weights(load_slot_weights(args.animal_weights, (n - 1) // 4 + 1, 3)[:, 2])
+    else:
+        animal_window = default_animal_window(n)
     r3 = ~(r2 | wide)
     weight = np.stack([outside_weight(r3[f], args.feather) for f in range(n)])[..., None]
     out = Path(args.out)
@@ -189,7 +238,8 @@ def review(args):
             "clip_margin_curve": p["clip_margin_curve"], "lpips_jump_curve": p["lpips_jump_curve"],
             "self_flow_instability_peak": p.get("self_flow_instability_peak"),
             "centroid_accel_spike_ratio": p.get("centroid_accel_spike_ratio"),
-            "windows": windows,
+            "windows": windows, "animal_window": animal_window,
+            "animal_clip_margin": round(animal_margin(p["clip_margin_curve"], animal_window), 4),
         }
     (out / "numeric.json").write_text(json.dumps(numeric, indent=2) + "\n")
     print(json.dumps({label: {k: v for k, v in m.items() if not k.endswith("_curve")} for label, m in numeric.items()}))
@@ -202,6 +252,8 @@ def gate(args):
     rows, result = [], {}
     for label, m in numeric.items():
         v = visual.get(label, {})
+        window = v.get("animal_window") or m.get("animal_window") or default_animal_window(len(m["clip_margin_curve"]))
+        margin = animal_margin(m["clip_margin_curve"], window)
         checks = {
             "single_body": v.get("single_body"),
             "progressive_ge_8": None if v.get("progressive_frames") is None
@@ -210,21 +262,25 @@ def gate(args):
             "preserved_r3_mse_lt_0.004": m["preserved_r3_mse"] < THRESH["preserved_r3_mse"],
             "endpoint_dino_gt_0.90": m["endpoint_dino_min"] > THRESH["endpoint_dino"],
             "fg_spill_lt_1pct": m["fg_spill_pct"] < THRESH["fg_spill_pct"],
+            "animal_clip_margin_gt_0": margin > THRESH["animal_clip_margin"],
         }
         passed = all(c is True for c in checks.values())
         result[label] = {"checks": checks, "pass": passed, "verdict": v.get("verdict"), "notes": v.get("notes"),
                          "numeric": {k: m[k] for k in ("peak_adj_lpips", "peak_adj_lpips_frame",
                                                        "peak_transition_lpips", "preserved_r3_mse",
-                                                       "endpoint_dino_min", "fg_spill_pct")}}
+                                                       "endpoint_dino_min", "fg_spill_pct")},
+                         "animal_window": list(window), "animal_clip_margin": round(margin, 4)}
         yn = lambda c: "?" if c is None else ("Y" if c else "N")  # noqa: E731
         rows.append(f"| {label} | {yn(checks['single_body'])} | {v.get('progressive_frames', '?')} "
                     f"{yn(checks['progressive_ge_8'])} | {m['peak_adj_lpips']:.3f} @f{m['peak_adj_lpips_frame']} "
                     f"{yn(checks['peak_adj_lpips_lt_0.20'])} | {m['preserved_r3_mse']:.5f} "
                     f"{yn(checks['preserved_r3_mse_lt_0.004'])} | {m['endpoint_dino_min']:.3f} "
                     f"{yn(checks['endpoint_dino_gt_0.90'])} | {m['fg_spill_pct']:.2f} {yn(checks['fg_spill_lt_1pct'])} "
+                    f"| {margin:+.3f} f{window[0]}-{window[1]} {yn(checks['animal_clip_margin_gt_0'])} "
                     f"| {v.get('verdict', '?')} | **{'PASS' if passed else 'FAIL'}** |")
     head = ("| run | single body | progressive frames (>=8) | peak adj LPIPS (<0.20) | preserved R3 MSE (<0.004) "
-            "| endpoint DINO (>0.90) | fg spill % (<1) | visual verdict | gate |\n|---|---|---|---|---|---|---|---|---|")
+            "| endpoint DINO (>0.90) | fg spill % (<1) | animal CLIP margin (>0) | visual verdict | gate |\n"
+            "|---|---|---|---|---|---|---|---|---|---|")
     md = head + "\n" + "\n".join(rows) + "\n"
     (Path(args.review) / "gate.json").write_text(json.dumps(result, indent=2) + "\n")
     if args.md:
@@ -247,6 +303,8 @@ def main():
     r.add_argument("--windows", help="Transition windows a:b,c:d (defaults for 49/81 frames).")
     r.add_argument("--animal", default="lion")
     r.add_argument("--feather", type=float, default=18.0, help="R3 composite feather (px).")
+    r.add_argument("--animal-window", help="Animal window a:b (frames, inclusive) for the CLIP margin check.")
+    r.add_argument("--animal-weights", help="J-3way weights JSON/file; animal window = slots with w_a >= 0.5.")
     r.add_argument("clips", nargs="+", help="label=raw.mp4[:animal]")
     g = sub.add_parser("gate")
     g.add_argument("--review", required=True, help="review --out dir (numeric.json)")

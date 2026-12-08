@@ -220,6 +220,10 @@ def make_pipeline(mode):
 def vace_kwargs(video, mask, scale):
     from PIL import Image
 
+    # VACE input masks stay strictly binary (0 preserve / 255 generate); any feathering belongs to the
+    # pixel-space composites after generation, never to the conditioning mask.
+    if mask.dtype != np.uint8 or not np.isin(mask, (0, GENERATE_MASK)).all():
+        raise ValueError("VACE mask must be binary {0, 255}")
     return {
         "video": [Image.fromarray(frame) for frame in video],
         "mask": [Image.fromarray(frame) for frame in mask],
