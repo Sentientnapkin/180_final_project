@@ -23,7 +23,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from fb_shots import RENDERS  # noqa: E402
+from fb_shots import RENDERS, SHOTS  # noqa: E402
 
 FRAMES = "8,20,28,32,36,40,44,48,52,58,66,78"
 
@@ -68,14 +68,16 @@ def main():
     if a.keys_only:
         print(f"PIPELINE_DONE {a.shot} keys-only {t_keys:.0f}s", flush=True)
         return
+    s = SHOTS[a.shot]
+    timing, (pf0, pf1), j3 = s.get("pipe_timing", "18,60"), s.get("pipe_pf", (18, 52)), s.get("pipe_j3", "slow")
     bundles = []
     for v in variants:
         name = f"p{v}"
         run([py, HERE / "fb_keyframes.py", "select", "--shot", a.shot, "--pick", fk.pick_spec(v)], log)
         (d / "keyframes" / f"keyframes_sheet.jpg").replace(d / "keyframes" / f"keyframes_sheet_{name}.jpg")
-        run([py, HERE / "fb_render.py", "bundle", "--shot", a.shot, "--name", f"{name}pre", "--timing", "18,60"], log)
+        run([py, HERE / "fb_render.py", "bundle", "--shot", a.shot, "--name", f"{name}pre", "--timing", timing], log)
         run([py, HERE / "fb_plate_fill.py", "--shot", a.shot, "--src", f"{name}pre", "--dst", name,
-             "--t0", "18", "--t1", "52", "--j3", "slow"], log)
+             "--t0", str(pf0), "--t1", str(pf1), "--j3", j3], log)
         bundles.append(name)
     seeds = list(range(a.seed0, a.seed0 + a.seeds))
     jobs = [{"shot": a.shot, "bundle": str(d / "bundles" / bundles[i % len(bundles)]), "seed": s, "preset": a.preset,

@@ -52,6 +52,10 @@ def key_prompt(shot, k):
         return (f"Inside the masked area add exactly one {desc}, {view} across the green football field in a full "
                 f"four-legged gallop, all four legs visible, paws on the grass. Only the animal: no person, no helmet, "
                 f"no jersey. ")
+    if k == 2 and s.get("oneway81") and s.get("reverse"):
+        return (f"Inside the masked area add {desc}, {view}, coming down from its hind legs onto all fours: its body "
+                f"tilted, its front paws reaching for the grass, mid-stride. Only the animal: one single animal body, "
+                f"no person, no helmet, no jersey, no rider. ")
     if k == 2 and s.get("oneway81"):
         return (f"Inside the masked area add {desc}, {view}, REARING UP onto its hind legs: its body "
                 f"tilted upright, its back paws on the grass and its front paws lifted off the ground, its head up. "
@@ -203,7 +207,11 @@ J3_OW81 = ([[0, 0, 1]] * 7 + [[0, 0.15, 0.85], [0, 0.35, 0.65], [0.05, 0.5, 0.45
 J3_OW81_SLOW = ([[0, 0, 1]] * 5 + [[0, 0.1, 0.9], [0, 0.25, 0.75], [0, 0.4, 0.6], [0.05, 0.5, 0.45], [0.1, 0.6, 0.3],
                                     [0.2, 0.6, 0.2], [0.35, 0.55, 0.1], [0.5, 0.45, 0.05], [0.65, 0.35, 0],
                                     [0.8, 0.2, 0], [0.9, 0.1, 0]] + [[1, 0, 0]] * 5)
-J3_PRESETS = {"ow81": J3_OW81, "slow": J3_OW81_SLOW}
+# animal held longer (role f0-28), ramp role f29-68: cal H2A (bear fully formed before the score)
+J3_OW81_LATE = ([[0, 0, 1]] * 7 + [[0, 0.1, 0.9], [0, 0.25, 0.75], [0, 0.4, 0.6], [0.05, 0.5, 0.45], [0.1, 0.6, 0.3],
+                                    [0.2, 0.6, 0.2], [0.35, 0.55, 0.1], [0.55, 0.45, 0], [0.75, 0.25, 0], [0.9, 0.1, 0]]
+                + [[1, 0, 0]] * 4)
+J3_PRESETS = {"ow81": J3_OW81, "slow": J3_OW81_SLOW, "late": J3_OW81_LATE}
 ENDPOINT_OW81 = ",".join(["0"] * 20 + ["1"])  # one-way fix scaled to 21 slots: anchor only the real (last) slot
 OW81 = dict(oneway81=True, idx=(0, 16, 36, 48, 60, 80), key_frames="0-4,16,36,48,60,76-80", timing="30,62",
             key_top="1,0.85,0.85,0.5", k1_erode_px=12, j3=J3_OW81, endpoint=ENDPOINT_OW81)  # beach R2 winners
@@ -249,4 +257,12 @@ def oneway_like(shot):
 # phase Q (uw round 2): rearing key earlier (f32) and the near-real key later (f52) -> a 20-frame transition
 SPREAD = dict(idx=(0, 16, 32, 52, 64, 80), key_frames="0-4,16,32,52,64,76-80")
 # SHOTS["uw_hl1_81w"].update(SPREAD)  # tried as uw b6: worse (early, blurry, trailing husky) -> b5 layout kept
+
+# psu (reversed): the k0 lion lock is empty on the 2nd reversed frame (camera move) -> lock k0 on the last frame only
+SHOTS["psu_hl1_81w"]["key_frames"] = "0,16,36,48,60,76-80"
+# cal (user, 2026-12-08): HUMAN -> ANIMAL. Window 45.6875-50.6875 s ends at the play's end (before the f79 wipe):
+# real player through the pile (f0-14), morph f14-52, golden bear gallops into the end zone (score ~f58-63).
+# Role time (reversed): animal r0-28, transition r28-66. Pipeline overrides: pipe_timing / pipe_pf / pipe_j3.
+SHOTS["cal_hl1_81w"].update(reverse=True, idx=(0, 12, 36, 52, 64, 80), key_frames="0,12,36,52,64,76-80",
+                            pipe_timing="28,66", pipe_pf=(28, 62), pipe_j3="late")
 
