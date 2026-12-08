@@ -28,7 +28,7 @@ SOURCE = ROOT / "candidates" / "lsu2_1_81w.mp4"
 CATCH_LOCK = (72, 80)  # real frames (the catch at ~f74) locked in both layers and exact in the composite
 SCENE = ("a sunny college football field with green turf, white yard lines, a crimson SEC logo and a crimson "
          "sideline crowd")
-LSU_COMMON = dict(idx=(0, 12, 36, 52, 64, 80), key_frames="0-4,12,36,52,64,72-80",
+LSU_COMMON = dict(idx=(0, 12, 36, 52, 64, 80), key_frames="0,12,36,52,64,72-80",
                   pipe_timing="28,66", pipe_pf=(28, 62), pipe_j3="late", pair="lsu2_1", catch_lock=CATCH_LOCK)
 SHOTS.update({
     "lsu2_A": ow_shot("tiger", "LSU", "a white number 1 jersey with purple and gold numbers, gold football pants and "
