@@ -6,3 +6,5 @@ torch>=2.3
 # huggingface_hub   # lets SAM 2 download checkpoints via from_pretrained
 # Stage 1 – video inpainting for moving cameras (optional; needed for --plate propainter)
 # git clone https://github.com/sczhou/ProPainter third_party/ProPainter && pip install -r third_party/ProPainter/requirements.txt
+# Generative pipeline (branch generative-morph): Gemini analysis + Gemini Omni Flash generation
+google-genai>=2.33

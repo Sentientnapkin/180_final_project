@@ -1,0 +1,90 @@
+"""Prompt construction for Gemini Omni Flash.
+
+Omni reads timecodes like "[2-5s]" in the prompt, so the morph schedule is written as
+one timecoded instruction per phase. The transformation order follows the staggered,
+per-part idea from the design doc: head features first, then hands/limbs, then torso.
+"""
+from __future__ import annotations
+
+from .plan import AnimalAnalysis, HumanAnalysis, Timeline
+
+STAGGER = ("the change starts at the head (ears, snout, eyes and fur appearing first), "
+           "spreads down the arms as the hands become front paws, then the legs reshape into "
+           "hind legs and the torso and back stretch and grow fur last")
+
+STYLE = ("One continuous, photorealistic shot with no cuts. The transformation is a physical, "
+         "continuous change of shape and texture, like real skin and bone reshaping. No "
+         "cross-dissolve, no fade, no double exposure, no flicker, no extra limbs, no second "
+         "animal or person appearing.")
+
+
+def _s(x: float) -> str:
+    return f"{x:g}"
+
+
+def _c(text: str) -> str:
+    """Clean a VLM-provided phrase for mid-sentence use (no trailing period)."""
+    return text.strip().rstrip(".;, ")
+
+
+def _clean(h: HumanAnalysis, a: AnimalAnalysis):
+    h = h.model_copy(update={k: _c(getattr(h, k)) for k in
+                             ("action", "subject_appearance", "setting", "camera", "direction_of_motion")})
+    a = a.model_copy(update={k: _c(getattr(a, k)) for k in
+                             ("species", "appearance", "gait", "action", "direction_of_motion")})
+    return h, a
+
+
+def _phases(tl: Timeline, h: HumanAnalysis, a: AnimalAnalysis, stagger: str) -> list[str]:
+    sp = a.species
+    return [
+        f"[0-{_s(tl.morph_in)}s] The person {h.action}, exactly as in the original.",
+        f"[{_s(tl.morph_in)}-{_s(tl.full_animal)}s] Without breaking stride, the person "
+        f"smoothly morphs into the {sp} from the reference images: {stagger}. Their posture "
+        f"shifts from upright on two legs to running on all four as the motion continues.",
+        f"[{_s(tl.full_animal)}-{_s(tl.morph_out)}s] The subject is now entirely the {sp} "
+        f"({a.appearance}), continuing the same movement the way a {sp} does: {a.gait}.",
+        f"[{_s(tl.morph_out)}-{_s(tl.full_human)}s] Still in motion, the {sp} smoothly morphs "
+        f"back into the same person, reversing the transformation: the torso and legs return "
+        f"first, the front paws become hands as they rise to an upright posture, and the head "
+        f"changes back last.",
+        f"[{_s(tl.full_human)}-{_s(tl.duration)}s] The original person, identical in "
+        f"appearance and clothing to the start, finishes the action on two legs.",
+    ]
+
+
+def build_edit_prompt(h: HumanAnalysis, a: AnimalAnalysis, tl: Timeline,
+                      stagger: str = STAGGER, extra: str = "") -> str:
+    """Prompt for editing the uploaded human video, with animal reference images."""
+    h, a = _clean(h, a)
+    lines = [
+        f"Edit this video of a person ({h.subject_appearance}) who {h.action}. Transform "
+        f"only the person; keep the camera ({h.camera}), the background ({h.setting}), the "
+        f"lighting, the framing, and the timing and direction of the motion "
+        f"({h.direction_of_motion}) the same as the original.",
+        "The attached images show the animal to use; match its appearance exactly.",
+        *_phases(tl, h, a, stagger),
+        STYLE,
+        "Keep everything else the same.",
+    ]
+    if extra:
+        lines.append(extra)
+    return "\n".join(lines)
+
+
+def build_reference_prompt(h: HumanAnalysis, a: AnimalAnalysis, tl: Timeline,
+                           stagger: str = STAGGER, extra: str = "") -> str:
+    """Prompt for generating from scratch with human + animal reference images."""
+    h, a = _clean(h, a)
+    lines = [
+        f"Create a video of the person from the first set of reference images "
+        f"({h.subject_appearance}). They {h.action}, moving {h.direction_of_motion}, "
+        f"in {h.setting}. Camera: {h.camera}.",
+        f"The animal is the {a.species} from the second set of reference images; match its "
+        f"appearance exactly.",
+        *_phases(tl, h, a, stagger),
+        STYLE,
+    ]
+    if extra:
+        lines.append(extra)
+    return "\n".join(lines)

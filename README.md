@@ -59,3 +59,33 @@ Outputs: `masks/runner/`, `masks/<part>/`, `plate/` (`B_t`), `plate_holes/`, `fo
 
 Prompt coordinates refer to the resized frames (`--max-side`, default 960), so keep `--max-side` the same between runs.
 Part masks are made mutually exclusive (each pixel goes to the part with the highest SAM 2 logit), which the depth-layered warping in Stage 3 relies on.
+
+## Generative pipeline (`generative-morph` branch)
+
+This approach is purely generative and skips Stages 1–5. It takes two videos, one of a person doing an action and one of an animal doing the same action, and produces one generated video. In it the person morphs into the animal part-way through the action and back into the person by the end.
+
+```
+human.mp4 ─┐                                      ┌─ animal reference frames (sharpest, VLM-chosen)
+           ├─ Gemini VLM analysis (structured) ───┤
+animal.mp4 ┘   appearance, gait, setting, timing  └─ timecoded prompt [0-2s] human … [9-10s] human
+                                                        │
+                       Gemini Omni Flash: edit human clip + animal refs ──► morph.mp4, compare.mp4
+```
+
+* **Analysis** (`gemini-3.8-flash`): each clip is uploaded and described with a JSON schema (`morph/generative/plan.py`). The human analysis also proposes the morph timing: start the morph on a lean or drop forward, morph back on a push-off.
+* **Generation** (`gemini-omni-1.2-flash`, Interactions API): `--strategy edit` (default) edits the uploaded human clip, which keeps its scene, camera and motion, using up to 3 animal reference images. `--strategy reference` generates a new shot from human and animal reference images only.
+* **Why not two videos straight into the generator?** Omni doesn't support reasoning over multiple input videos in one request. So the animal video goes in through the VLM's description and the reference frames.
+* **Limits:** output length is 3–15 s, so the human clip is trimmed to at most 15 s (`--human-start`, `--duration`). Editing uploaded videos is unavailable in the EEA, Switzerland and the UK, and Omni may refuse inputs containing certain recognizable people.
+
+```bash
+export GEMINI_API_KEY=...
+# 1. plan only (analysis calls, no generation); then read outputs/gen1/prompt.txt
+python scripts/generative_morph.py run --human data/me.mp4 --animal data/wolf.mp4 --out outputs/gen1 --dry-run
+# 2. generate, reusing the plan (edit prompt.txt first if you like)
+python scripts/generative_morph.py run --human data/me.mp4 --animal data/wolf.mp4 --out outputs/gen1 \
+    --plan outputs/gen1/plan.json --prompt-file outputs/gen1/prompt.txt
+# 3. follow-up edits in the same Omni conversation
+python scripts/generative_morph.py refine --from outputs/gen1 "Make the morph back to human slower."
+```
+
+Timeline overrides: `--morph-in 2 --full-animal 3.5 --morph-out 7 --full-human 9`. Tests: `python tests/test_generative.py` (offline; uses a fake client).
