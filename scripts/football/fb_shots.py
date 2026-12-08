@@ -88,10 +88,10 @@ def video_prompts(shot):
             else "rising from a four-legged gallop onto two legs")
     m = (f"One single body only, mid-transformation: the same running {short} {move}, its {fur} fur receding and its "
          f"shoulders, arms and legs lengthening into one football player in {s['kit']}, one continuous body in one "
-         f"place, nobody on its back, no second figure. {cam}")
+         f"place, nobody on its back, no second figure, its tail shrinking away into the body. {cam}")
     a = (f"One single animal only: {desc} sprints in a natural four-legged gallop, paws pounding the turf. {cam}")
     neg = ("two bodies, second animal, person riding an animal, rider, duplicate head, detached limbs, transparent "
-           "ghost, pasted cutout, sideways sliding paws, cartoon, mascot costume, extra players, long red hair, "
+           "ghost, fur cape, trailing fur, tail on a person, animal lying on the ground, pasted cutout, sideways sliding paws, cartoon, mascot costume, extra players, long red hair, "
            "flowing hair, wig")
     return h, m, a, neg
 
@@ -245,3 +245,8 @@ SHOTS.update({
 def oneway_like(shot):
     s = SHOTS[shot]
     return s.get("oneway81") or not s.get("twoway")
+
+# phase Q (uw round 2): rearing key earlier (f32) and the near-real key later (f52) -> a 20-frame transition
+SPREAD = dict(idx=(0, 16, 32, 52, 64, 80), key_frames="0-4,16,32,52,64,76-80")
+# SHOTS["uw_hl1_81w"].update(SPREAD)  # tried as uw b6: worse (early, blurry, trailing husky) -> b5 layout kept
+

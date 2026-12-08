@@ -31,6 +31,45 @@ MIX_RT = {1: 0.5, 2: 1.0, 3: 1.0, 4: 0.2}  # round trip: k0/k5 are real frames, 
 TOP_PAD_RT = {1: 20, 2: 0, 3: 0, 4: 40}
 
 
+LIGHTNING = ("/data/backups/rganapa/Sebastian/.cache/hf_new/hub/models--lightx2v--Qwen-Image-Lightning/snapshots/"
+             "d468c534b360e0754c6bf9e38ed49e1e09cd2e2a/Qwen-Image-Edit-Lightning-8steps-V1.0-bf16.safetensors")
+
+
+def lightning_pipeline():
+    """Qwen-Image-Edit + the lightx2v 8-step Lightning LoRA (fused), its shift-3 flow-match scheduler; run without CFG."""
+    import math
+    from diffusers import FlowMatchEulerDiscreteScheduler
+    pipe, snap = bkq.pipeline()
+    pipe.scheduler = FlowMatchEulerDiscreteScheduler.from_config({
+        "base_image_seq_len": 256, "base_shift": math.log(3), "invert_sigmas": False, "max_image_seq_len": 8192,
+        "max_shift": math.log(3), "num_train_timesteps": 1000, "shift": 1.0, "shift_terminal": None,
+        "stochastic_sampling": False, "time_shift_type": "exponential", "use_beta_sigmas": False,
+        "use_dynamic_shifting": True, "use_exponential_sigmas": False, "use_karras_sigmas": False})
+    pipe.load_lora_weights(LIGHTNING)
+    pipe.fuse_lora()
+    pipe.unload_lora_weights()
+    return pipe, snap + "+lightning8"
+
+
+def run_edit_fast(pipe, image, mask, prompt, seed, steps, strength):
+    """bkq.run_edit with true_cfg_scale 1 (Lightning is CFG-distilled)."""
+    import torch
+    original = torch.Tensor.prod
+
+    def shape_prod(tensor, *a, **k):
+        if tensor.is_cuda and tensor.dtype == torch.int64 and tensor.numel() <= 64:
+            return original(tensor.cpu(), *a, **k).to(tensor.device)
+        return original(tensor, *a, **k)
+    torch.Tensor.prod = shape_prod
+    try:
+        img = pipe(image=image, mask_image=mask, strength=strength, prompt=prompt, negative_prompt=" ",
+                   true_cfg_scale=1.0, num_inference_steps=steps,
+                   generator=torch.Generator("cuda").manual_seed(seed)).images[0]
+    finally:
+        torch.Tensor.prod = original
+    return np.asarray(img.convert("RGB").resize((832, 480), Image.Resampling.LANCZOS))
+
+
 def load(shot):
     d = RENDERS / shot / "assets"
     with np.load(d / "task.npz") as t:
@@ -46,12 +85,31 @@ def frame_of(s, k, n):
     return n - 1 - f if s.get("reverse") else f
 
 
-def cmd_gen(a):
+# frozen phase-Q keyframe recipe: (key, base, strength); 2 seeds each, tag "_p"
+RECIPE = [(0, "plate", 1.0), (1, "plate", 1.0), (2, "source", 1.0), (3, "source", 0.75), (4, "source", 0.6)]
+
+
+def cmd_genset(a):
+    """All five keys of the frozen recipe with ONE model load (Lightning by default)."""
+    from argparse import Namespace
+    pipe = lightning_pipeline() if a.lightning else bkq.pipeline()
+    for k, base, st in RECIPE:
+        cmd_gen(Namespace(shot=a.shot, tag="_p", keys=str(k), seeds=a.seeds, bases=base, steps=a.steps,
+                          strengths=str(st), lightning=a.lightning, prompt_file=None), pipe)
+
+
+def pick_spec(seed):
+    """select --pick string for the genset candidates of one seed."""
+    return ",".join(f"{k}:{base}_p_s{seed}" + ("" if st == 1.0 else f"_st{st}") for k, base, st in RECIPE)
+
+
+def cmd_gen(a, loaded=None):
     s = SHOTS[a.shot]
     src, plate, r1, r2, fp = load(a.shot)
     out = RENDERS / a.shot / "keyframes"
     (out / "candidates").mkdir(parents=True, exist_ok=True)
-    pipe, snap = bkq.pipeline()
+    pipe, snap = loaded or (lightning_pipeline() if a.lightning else bkq.pipeline())
+    edit = run_edit_fast if a.lightning else bkq.run_edit
     for k in [int(x) for x in a.keys.split(",")]:
         f = frame_of(s, k, len(src))
         mix, pad = (MIX_RT, TOP_PAD_RT) if s.get("twoway") else (MIX, TOP_PAD)
@@ -61,18 +119,18 @@ def cmd_gen(a):
         tiles = [bkq.label(show, f"source f{f} + mask")]
         soft = cv2.GaussianBlur(m.astype(np.float32), (0, 0), 3)[..., None]
         mirror = k in s["mirror"]
-        text = key_prompt(a.shot, k) + KEEP
+        text = (Path(a.prompt_file).read_text().strip() + " " if a.prompt_file else key_prompt(a.shot, k)) + KEEP
         if mirror:
             text = text.replace("to the left", "to the right").replace("head on the left", "head on the right")
         for base_name in a.bases.split(","):
             base = src[f] if base_name == "source" else plate[f]
             for seed, st in [(int(x), float(y)) for x in a.seeds.split(",") for y in a.strengths.split(",")]:
                 if mirror:
-                    raw = bkq.run_edit(pipe, Image.fromarray(np.ascontiguousarray(base[:, ::-1])),
+                    raw = edit(pipe, Image.fromarray(np.ascontiguousarray(base[:, ::-1])),
                                        Image.fromarray(np.ascontiguousarray(np.where(m, 255, 0).astype(np.uint8)[:, ::-1])),
                                        text, seed, a.steps, st)[:, ::-1]
                 else:
-                    raw = bkq.run_edit(pipe, Image.fromarray(base), Image.fromarray(np.where(m, 255, 0).astype(np.uint8)),
+                    raw = edit(pipe, Image.fromarray(base), Image.fromarray(np.where(m, 255, 0).astype(np.uint8)),
                                        text, seed, a.steps, st)
                 blend = np.rint(raw * soft + plate[f] * (1 - soft)).astype(np.uint8)
                 comp = bkq.composite(blend, src[f], r2[f])
@@ -85,7 +143,7 @@ def cmd_gen(a):
         sheet = np.concatenate([np.concatenate(tiles[i:i + 3], 1) for i in range(0, len(tiles), 3)], 0)
         sheet = cv2.resize(sheet, None, fx=0.6, fy=0.6, interpolation=cv2.INTER_AREA)
         cv2.imwrite(str(out / f"candidates_k{k}{a.tag}.jpg"), cv2.cvtColor(sheet, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 88])
-        (out / f"prompt_k{k}.txt").write_text(text + "\n")
+        (out / f"prompt_k{k}{a.tag}.txt").write_text(text + "\n")
 
 
 def cmd_select(a):
@@ -115,12 +173,19 @@ def main():
     g.add_argument("--seeds", default="0,1")
     g.add_argument("--bases", default="plate,source")
     g.add_argument("--steps", type=int, default=40)
+    g.add_argument("--lightning", action="store_true", help="8-step Lightning LoRA, no CFG (use --steps 8)")
+    g.add_argument("--prompt-file", help="override the key prompt (KEEP is appended); {view}/{kit} are not expanded")
     g.add_argument("--strengths", default="1.0", help="inpaint strength(s); <1 keeps the base frame's pose (hybrids)")
     s = sub.add_parser("select")
     s.add_argument("--shot", required=True)
     s.add_argument("--pick", required=True, help="k:tag,... e.g. 0:plate_s0,1:plate_s1,2:source_s0,3:...,4:...")
+    gs = sub.add_parser("genset")
+    gs.add_argument("--shot", required=True)
+    gs.add_argument("--seeds", default="0,1")
+    gs.add_argument("--steps", type=int, default=8)
+    gs.add_argument("--lightning", type=int, default=1)
     a = ap.parse_args()
-    cmd_gen(a) if a.cmd == "gen" else cmd_select(a)
+    {"gen": cmd_gen, "select": cmd_select, "genset": cmd_genset}[a.cmd](a)
 
 
 if __name__ == "__main__":

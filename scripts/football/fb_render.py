@@ -129,7 +129,7 @@ def cmd_worker(a):
     import anchored
     import engine as eng
     lora = anchored.LORA if a.lora else None
-    e = eng.Engine(str(Path("/data/backups/rganapa/Sebastian/morph_runs/speed/_cache")), compile=False, lora=lora)
+    e = eng.Engine(str(Path("/data/backups/rganapa/Sebastian/morph_runs/speed/_cache")), compile=a.compile, lora=lora)
     r = anchored.AnchoredRenderer(e)
     print(json.dumps({"ready": True}), flush=True)
     for job in json.loads(Path(a.jobs).read_text()):
@@ -143,13 +143,58 @@ def cmd_worker(a):
             out = Path(job["out_dir"])
             out.mkdir(parents=True, exist_ok=True)
             t0 = time.monotonic()
-            _, st = r.render(args, opts, None, out / "out.mp4")
+            mag = json.loads(anchored.MAG_RATIOS.read_text()) if opts.cache == "magcache" else None
+            _, st = r.render(args, opts, mag, out / "out.mp4")
             st.update(job=job, wall=round(time.monotonic() - t0, 1))
             (out / "log.json").write_text(json.dumps(st, indent=1, default=str))
             print(json.dumps({"name": str(out), "render_sec": st["render_sec"]}), flush=True)
         except Exception:
             traceback.print_exc()
             print(json.dumps({"job": job, "error": traceback.format_exc()[-600:]}), flush=True)
+
+
+def cmd_serve(a):
+    """Persistent worker: load the engine once, then render every job list dropped into QUEUE/g<gpu>/*.json
+    (renamed to *.running, then *.done). Cuts the per-round model load / compile out of seed screening."""
+    if os.environ.get("CUDA_VISIBLE_DEVICES") != str(a.gpu):
+        raise SystemExit("source scripts/env_gpu.sh <gpu> first")
+    import anchored
+    import engine as eng
+    lora = anchored.LORA if a.lora else None
+    e = eng.Engine(str(Path("/data/backups/rganapa/Sebastian/morph_runs/speed/_cache")), compile=a.compile, lora=lora)
+    r = anchored.AnchoredRenderer(e)
+    q = Path(a.queue) / f"g{a.gpu}"
+    q.mkdir(parents=True, exist_ok=True)
+    print(json.dumps({"ready": True, "queue": str(q)}), flush=True)
+    while True:
+        files = sorted(q.glob("*.json"))
+        if not files:
+            if (q / "STOP").exists():
+                return 0
+            time.sleep(2)
+            continue
+        run = files[0].with_suffix(".running")
+        files[0].rename(run)
+        for job in json.loads(run.read_text()):
+            try:
+                knobs, needs_lora = anchored.PRESETS[job["preset"]]
+                if needs_lora != bool(lora):
+                    raise RuntimeError(f"preset {job['preset']} needs lora={needs_lora}")
+                opts = replace(eng.RenderOptions(), **knobs)
+                args = anchored.parse_anchored(shot_argv(job["shot"], job["bundle"], job["seed"], opts.steps,
+                                                         job.get("cs", 0.85), job.get("weights")))
+                out = Path(job["out_dir"])
+                out.mkdir(parents=True, exist_ok=True)
+                mag = json.loads(anchored.MAG_RATIOS.read_text()) if opts.cache == "magcache" else None
+                t0 = time.monotonic()
+                _, st = r.render(args, opts, mag, out / "out.mp4")
+                st.update(job=job, wall=round(time.monotonic() - t0, 1))
+                (out / "log.json").write_text(json.dumps(st, indent=1, default=str))
+                print(json.dumps({"name": str(out), "render_sec": st["render_sec"]}), flush=True)
+            except Exception:
+                traceback.print_exc()
+                print(json.dumps({"job": job, "error": traceback.format_exc()[-600:]}), flush=True)
+        run.rename(run.with_suffix(".done"))
 
 
 def main():
@@ -167,8 +212,14 @@ def main():
     w.add_argument("--gpu", required=True)
     w.add_argument("--jobs", required=True)
     w.add_argument("--lora", action="store_true")
+    w.add_argument("--compile", action="store_true", help="torch.compile (set TORCHINDUCTOR_COMPILE_THREADS=1)")
+    v = sub.add_parser("serve")
+    v.add_argument("--gpu", required=True)
+    v.add_argument("--queue", required=True)
+    v.add_argument("--lora", action="store_true")
+    v.add_argument("--compile", action="store_true")
     a = ap.parse_args()
-    sys.exit(cmd_bundle(a) if a.cmd == "bundle" else cmd_worker(a))
+    sys.exit({"bundle": cmd_bundle, "worker": cmd_worker, "serve": cmd_serve}[a.cmd](a))
 
 
 if __name__ == "__main__":
