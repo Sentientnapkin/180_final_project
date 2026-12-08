@@ -5,7 +5,7 @@ Instead of asking the video model to invent the whole transformation in one pass
   1. Pick anchor times in the real human clip from the timeline.
   2. Make a keyframe image at each anchor (default stages 0, 33, 67, 100 % and back). The image
      model builds them as a chain: each keyframe advances the previous one a small step (so fur,
-     torn clothing, face and size carry over), posed like the real frame at that moment; each
+     face and proportions carry over), posed like the real frame at that moment; each
      returning hybrid copies the forward hybrid of the same percentage. You can inspect (or
      hand-replace) them before any video is generated.
   3. Generate every transition as its own short Omni interpolation (first image -> last image),
@@ -20,12 +20,14 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 from dataclasses import asdict, dataclass
 
 from . import gemini
 from .anatomy import MorphAnatomy
 from .plan import AnimalAnalysis, HumanAnalysis, Timeline
-from .prompts import STYLE, _a, _clean
+from .metrics import Metrics, segment_quality, usage_dict, video_stats
+from .prompts import CLOTHES, STYLE, _a, _clean
 
 IMAGE_MODEL = "gemini-nano-banana-2.1"
 
@@ -69,10 +71,13 @@ def schedule(tl: Timeline, stages=DEFAULT_STAGES) -> list[Keyframe]:
 
 # --------------------------------------------------------------------------- images
 def generate_image(client, prompt: str, images: list[str], dst: str, aspect_ratio: str = "16:9",
-                   image_size: str = "1K", model: str = IMAGE_MODEL) -> str:
+                   image_size: str = "1K", model: str = IMAGE_MODEL, rec: dict | None = None) -> str:
     inter = client.interactions.create(
         model=model, input=[gemini.text_part(prompt), *[gemini.image_part(p) for p in images]],
         response_format={"type": "image", "aspect_ratio": aspect_ratio, "image_size": image_size})
+    if rec is not None:
+        rec.update(model=model, usage=usage_dict(inter), interaction_id=getattr(inter, "id", None),
+                   input_images=len(images), prompt_chars=len(prompt))
     out = getattr(inter, "output_image", None)
     if out is None or not getattr(out, "data", None):
         raise RuntimeError(f"no image returned for {os.path.basename(dst)} "
@@ -80,6 +85,8 @@ def generate_image(client, prompt: str, images: list[str], dst: str, aspect_rati
                            f"text={getattr(inter, 'output_text', None)!r})")
     with open(dst, "wb") as f:
         f.write(base64.b64decode(out.data))
+    if rec is not None:
+        rec["bytes"] = os.path.getsize(dst)
     return dst
 
 
@@ -117,17 +124,22 @@ def forward_step_prompt(h: HumanAnalysis, a: AnimalAnalysis, anat: MorphAnatomy,
     if pct == 100:
         goal = (f"Finish the transformation: show the same creature as a complete {a.species} "
                 f"(coat, mane and markings as in the remaining reference images), running in a "
-                f"{a.gait}. No clothing or human feature remains.")
+                f"{a.gait}. No human feature remains.")
     else:
         goal = (f"Advance it one small, even step to {pct}% transformed: {anat.stage(pct)} "
-                f"Anatomical correspondence: {anat.mapping_text()}. Every region, head and face "
-                f"included, moves forward by about the same amount; at {pct}% the face is a "
-                f"{pct}% blend of the person's face and the {a.species}'s, NOT a complete "
-                f"{a.species} head on a hybrid body. Avoid: {'; '.join(anat.avoid)}.")
+                f"Anatomical correspondence: {anat.mapping_text()}. Avoid: {'; '.join(anat.avoid)}.")
+        face = (f"MOST IMPORTANT: every region, the head and face included, is only about {pct}% "
+                f"transformed. The face is a {pct}% blend of the person's face and the "
+                f"{a.species}'s ({'still clearly the person, with only the first animal features' if pct < 50 else 'more animal than person, but the person still recognisable'}). "
+                f"NOT a complete {a.species} head on a human or hybrid body. ")
+        return (f"{face}Image 2 shows {prev}. {goal} Continuity with image 2 is essential: keep "
+                f"everything already established there (the same fur colour, pattern and "
+                f"coverage, the same face and body proportions) and only push it further; "
+                f"nothing that has already changed reverts. {CLOTHES} {POSE} {KEEP}")
     return (f"Image 2 shows {prev}. {goal} Continuity with image 2 is essential: keep everything "
-            f"already established there (the same fur colour and pattern, the same tears in the "
-            f"same clothing, the same face and body proportions) and only push it further; "
-            f"nothing that has already changed reverts. {POSE} {KEEP}")
+            f"already established there (the same fur colour, pattern and coverage, the same "
+            f"face and body proportions) and only push it further; nothing that has already "
+            f"changed reverts. {CLOTHES} {POSE} {KEEP}")
 
 
 def return_step_prompt(h: HumanAnalysis, a: AnimalAnalysis, anat: MorphAnatomy, pct: int,
@@ -141,15 +153,15 @@ def return_step_prompt(h: HumanAnalysis, a: AnimalAnalysis, anat: MorphAnatomy, 
     return (f"Image 2 shows the creature a moment ago, {prev_pct}% {a.species}. It is now "
             f"transforming back into the person ({h.subject_appearance}). Image 3 shows exactly "
             f"what this creature looked like at {pct}% during its forward transformation: match "
-            f"image 3's appearance precisely (the same face, fur coverage, proportions and torn "
-            f"clothing). Stage description: {anat.stage(pct)} "
-            f"It is one coherent creature, every limb attached and bearing weight. {POSE} {KEEP}")
+            f"image 3's appearance precisely (the same face, fur coverage and proportions). Stage "
+            f"description: {anat.stage(pct)} It is one coherent creature, every limb attached and "
+            f"bearing weight. {CLOTHES} {POSE} {KEEP}")
 
 
 def make_keyframes(client, keys: list[Keyframe], human_clip: str, animal_refs: list[str],
                    h: HumanAnalysis, a: AnimalAnalysis, anat: MorphAnatomy, out_dir: str,
                    aspect_ratio: str, model: str = IMAGE_MODEL, reuse: bool = False,
-                   log=print) -> list[Keyframe]:
+                   log=print, metrics: Metrics | None = None) -> list[Keyframe]:
     """Generate keyframes as a chain, each one a small step from the previous one.
 
     Forward: human -> s1 -> s2 -> animal, each made from (real frame for pose, previous keyframe
@@ -157,13 +169,15 @@ def make_keyframes(client, keys: list[Keyframe], human_clip: str, animal_refs: l
     hybrid copies the forward hybrid of the same percentage, in the new pose.
     """
     from .media import extract_frames
+    metrics = metrics or Metrics(None)
     os.makedirs(out_dir, exist_ok=True)
     real_dir = os.path.join(out_dir, "source_frames")
-    for k in keys:
-        k.src = extract_frames(human_clip, [k.time], real_dir, k.name, max_side=1280)[0]
-        if k.real:
-            k.path = os.path.join(out_dir, f"{k.name}.jpg")
-            shutil.copyfile(k.src, k.path)
+    with metrics.step("source_frames", f"{len(keys)} frames"):
+        for k in keys:
+            k.src = extract_frames(human_clip, [k.time], real_dir, k.name, max_side=1280)[0]
+            if k.real:
+                k.path = os.path.join(out_dir, f"{k.name}.jpg")
+                shutil.copyfile(k.src, k.path)
 
     def existing(k):
         for ext in (".png", ".jpg", ".jpeg"):
@@ -181,6 +195,7 @@ def make_keyframes(client, keys: list[Keyframe], human_clip: str, animal_refs: l
         if reuse and existing(k):
             k.path = existing(k)
             log(f"  reusing {os.path.basename(k.path)}")
+            metrics.skipped("keyframe", k.name, percent=k.percent, returning=k.returning)
             prev = k
             continue
         if not k.returning:
@@ -191,9 +206,12 @@ def make_keyframes(client, keys: list[Keyframe], human_clip: str, animal_refs: l
             prompt = return_step_prompt(h, a, anat, k.percent, prev.percent, template)
             images = [k.src, prev.path] + ([template.path] if k.percent < 100 else animal_refs[:1])
         log(f"  generating {k.name} ({k.percent}%{' returning' if k.returning else ''})")
-        k.path = match_size(generate_image(client, prompt, images,
-                                           os.path.join(out_dir, f"{k.name}.png"),
-                                           aspect_ratio, model=model), k.src)
+        with metrics.step("keyframe", k.name, percent=k.percent, returning=k.returning,
+                          source_time_s=k.time) as rec:
+            k.path = match_size(generate_image(client, prompt, images,
+                                               os.path.join(out_dir, f"{k.name}.png"),
+                                               aspect_ratio, model=model, rec=rec), k.src)
+        log(f"    {rec['seconds']:.1f}s")
         prev = k
     return keys
 
@@ -269,12 +287,29 @@ def plan_segments(keys: list[Keyframe], h, a, anat, mode="auto") -> list[Segment
 
 
 def generate_segment(client, seg: Segment, k0: Keyframe, k1: Keyframe, dst: str, aspect_ratio: str,
-                     resolution: str, model: str = gemini.GENERATION_MODEL) -> Segment:
+                     resolution: str, model: str = gemini.GENERATION_MODEL,
+                     metrics: Metrics | None = None) -> Segment:
+    metrics = metrics or Metrics(None)
     parts = [gemini.image_part(k0.path), gemini.image_part(k1.path), gemini.text_part(seg.prompt)]
-    inter = gemini.generate_video(client, parts, seg.seconds, aspect_ratio, resolution, model=model)
-    seg.interaction_id = inter.id
-    gemini.save_output_video(client, inter, dst)
+    with metrics.step("segment", f"{seg.start}->{seg.end}", model=model,
+                      requested_seconds=seg.seconds, resolution=resolution,
+                      prompt_chars=len(seg.prompt)) as rec:
+        t = time.perf_counter()
+        inter = gemini.generate_video(client, parts, seg.seconds, aspect_ratio, resolution, model=model)
+        rec.update(generate_s=round(time.perf_counter() - t, 3), interaction_id=inter.id,
+                   usage=usage_dict(inter))
+        seg.interaction_id = inter.id
+        t = time.perf_counter()
+        gemini.save_output_video(client, inter, dst, rec=rec)
+        rec["download_s"] = round(time.perf_counter() - t, 3)
+        st = video_stats(dst)
+        rec.update(actual_seconds=st["duration_s"], fps=st["fps"], width=st["width"],
+                   height=st["height"], bytes=st["bytes"])
     seg.video = dst
+    try:
+        metrics.quality("segment", f"{seg.start}->{seg.end}", **segment_quality(dst, k0.path, k1.path))
+    except Exception as e:  # noqa: BLE001 - quality stats must never break a paid run
+        metrics.quality("segment", f"{seg.start}->{seg.end}", error=repr(e))
     return seg
 
 
@@ -291,7 +326,8 @@ def _norm(src: str, dst: str, w: int, h: int, fps: int, start: float = 0.0,
 
 
 def stitch(human_clip: str, keys: list[Keyframe], segs: list[Segment], dst: str,
-           size: tuple[int, int], fps: int = 24, clip_duration: float | None = None) -> str:
+           size: tuple[int, int], fps: int = 24, clip_duration: float | None = None,
+           boundaries: list | None = None) -> str:
     """real [0, first anchor) + segments (each minus its duplicated first frame) + real (last anchor, end]."""
     w, h = size
     with tempfile.TemporaryDirectory() as tmp:
@@ -309,6 +345,11 @@ def stitch(human_clip: str, keys: list[Keyframe], segs: list[Segment], dst: str,
             p = os.path.join(tmp, "99_tail.mp4")
             _norm(human_clip, p, w, h, fps, tail_start, drop_first_frame=True)
             pieces.append(p)
+        if boundaries is not None:          # output times where one piece meets the next
+            t = 0.0
+            for p in pieces[:-1]:
+                t += video_stats(p)["duration_s"] or 0.0
+                boundaries.append(round(t, 4))
         lst = os.path.join(tmp, "list.txt")
         with open(lst, "w") as f:
             f.writelines(f"file '{p}'\n" for p in pieces)

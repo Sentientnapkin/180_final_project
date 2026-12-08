@@ -12,12 +12,19 @@ STAGGER = ("the change starts at the head (ears, snout, eyes and fur appearing f
            "spreads down the arms as the hands become front paws, then the legs reshape into "
            "hind legs and the torso and back stretch and grow fur last")
 
+CLOTHES = ("Clothing gets no special treatment: the person transforms straight into the animal. "
+           "Any part of the body that has transformed shows only the animal's own natural fur "
+           "colour and texture: no fabric, no fabric colour or pattern carried into the fur, no "
+           "hood, seams, logos or shoes there; parts that have not transformed yet still look "
+           "like the person as filmed. No tearing, ripping, shredding, bursting, stretching, "
+           "hanging, flapping or falling fabric, and no scraps of clothing on the creature.")
+
 STYLE = ("One continuous, photorealistic shot with no cuts. The camera framing and zoom stay "
          "as in the original and the subject's whole body stays in frame, at the same size, the "
          "whole time. The transformation is a physical, continuous change of shape and texture, "
          "like real skin and bone reshaping: there is only ever ONE body on screen. No "
          "cross-dissolve, no fade, no ghosted or semi-transparent figure, no double exposure, no "
-         "flicker, no extra limbs, no second animal or person appearing.")
+         "flicker, no extra limbs, no second animal or person appearing. " + CLOTHES)
 
 
 def _s(x: float) -> str:

@@ -5,9 +5,11 @@ Pass `client` explicitly (a `google.genai.Client`) so tests can substitute a fak
 from __future__ import annotations
 
 import base64
+import os
 import re
 import time
 
+from .metrics import usage_dict
 from .plan import AnimalAnalysis, HumanAnalysis
 
 ANALYSIS_MODEL = "gemini-3.8-flash"
@@ -26,10 +28,13 @@ def _state(f) -> str:
     return str(getattr(s, "name", s) or "")
 
 
-def upload_and_wait(client, path: str, timeout: float = 600, poll: float = 2.0):
+def upload_and_wait(client, path: str, timeout: float = 600, poll: float = 2.0, rec: dict | None = None):
     """Upload via the Files API and wait until it is ACTIVE (videos are processed first)."""
+    t_up = time.time()
     f = client.files.upload(file=path)
     t0 = time.time()
+    if rec is not None:
+        rec.update(bytes=os.path.getsize(path), upload_s=round(t0 - t_up, 3))
     while _state(f) == "PROCESSING":
         if time.time() - t0 > timeout:
             raise TimeoutError(f"{path} still processing after {timeout}s")
@@ -37,6 +42,8 @@ def upload_and_wait(client, path: str, timeout: float = 600, poll: float = 2.0):
         f = client.files.get(name=f.name)
     if _state(f) == "FAILED":
         raise RuntimeError(f"file processing failed for {path}")
+    if rec is not None:
+        rec.update(processing_wait_s=round(time.time() - t0, 3), file=getattr(f, "name", None))
     return f
 
 
@@ -62,12 +69,14 @@ where exactly ONE animal is in frame, whole body visible, sharp, seen from the s
 preferably doing that same action. Report which way it faces at those timestamps."""
 
 
-def _structured(client, model: str, parts: list, schema):
+def _structured(client, model: str, parts: list, schema, rec: dict | None = None):
     from google.genai import types
     resp = client.models.generate_content(
         model=model, contents=parts,
         config=types.GenerateContentConfig(response_mime_type="application/json",
                                            response_schema=schema))
+    if rec is not None:
+        rec.update(model=model, usage=usage_dict(resp))
     parsed = getattr(resp, "parsed", None)
     if isinstance(parsed, schema):
         return parsed
@@ -75,15 +84,16 @@ def _structured(client, model: str, parts: list, schema):
 
 
 def analyze_human(client, video_file, duration: float, model: str = ANALYSIS_MODEL,
-                  notes: str = "") -> HumanAnalysis:
+                  notes: str = "", rec: dict | None = None) -> HumanAnalysis:
     text = HUMAN_INSTRUCTIONS.format(dur=duration) + (f"\nExtra notes: {notes}" if notes else "")
-    return _structured(client, model, [video_file, text], HumanAnalysis)
+    return _structured(client, model, [video_file, text], HumanAnalysis, rec)
 
 
 def analyze_animal(client, video_file, duration: float, model: str = ANALYSIS_MODEL,
-                   notes: str = "", human_action: str = "runs") -> AnimalAnalysis:
+                   notes: str = "", human_action: str = "runs",
+                   rec: dict | None = None) -> AnimalAnalysis:
     text = ANIMAL_INSTRUCTIONS.format(dur=duration, human_action=human_action) + (f"\nExtra notes: {notes}" if notes else "")
-    return _structured(client, model, [video_file, text], AnimalAnalysis)
+    return _structured(client, model, [video_file, text], AnimalAnalysis, rec)
 
 
 # --------------------------------------------------------------------------- generation
@@ -154,7 +164,8 @@ def _wait_active(client, name: str, timeout: float, poll: float) -> None:
         time.sleep(poll)
 
 
-def save_output_video(client, interaction, dst: str, timeout: float = 600, poll: float = 3.0) -> str:
+def save_output_video(client, interaction, dst: str, timeout: float = 600, poll: float = 3.0,
+                      rec: dict | None = None) -> str:
     """Write the interaction's video to `dst`.
 
     Tries, in order: inline base64 data; the Files API file named in the URI; re-fetching the
@@ -166,10 +177,14 @@ def save_output_video(client, interaction, dst: str, timeout: float = 600, poll:
         status = getattr(interaction, "status", None)
         text = getattr(interaction, "output_text", None)
         raise RuntimeError(f"no video returned (status={status}, errors={errs}, text={text!r})")
+    def done(how):
+        if rec is not None:
+            rec.update(download_via=how, bytes=os.path.getsize(dst))
+        return dst
     if getattr(ov, "data", None):
         with open(dst, "wb") as fh:
             fh.write(base64.b64decode(ov.data))
-        return dst
+        return done("inline")
     problems = []
     name = file_name_from_uri(getattr(ov, "uri", None))
     if name:
@@ -179,7 +194,7 @@ def save_output_video(client, interaction, dst: str, timeout: float = 600, poll:
             if data:
                 with open(dst, "wb") as fh:
                     fh.write(data)
-                return dst
+                return done("files_api")
         except Exception as e:  # noqa: BLE001 - fall through to the next method
             problems.append(f"files API ({name}): {e!r}")
     iid = getattr(interaction, "id", None)
@@ -190,7 +205,7 @@ def save_output_video(client, interaction, dst: str, timeout: float = 600, poll:
             if ov2 is not None and getattr(ov2, "data", None):
                 with open(dst, "wb") as fh:
                     fh.write(base64.b64decode(ov2.data))
-                return dst
+                return done("interactions_get")
             problems.append("interactions.get returned no inline video")
         except Exception as e:  # noqa: BLE001
             problems.append(f"interactions.get({iid}): {e!r}")

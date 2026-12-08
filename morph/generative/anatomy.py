@@ -11,6 +11,10 @@ from pydantic import BaseModel, Field
 
 from .plan import AnimalAnalysis, HumanAnalysis
 
+# bump when the instructions change in a way that makes saved plans stale
+# (v2: no clothing effects; clothes turn into fur with the skin)
+ANATOMY_VERSION = 3   # v3: transformed regions take the animal's natural fur colour
+
 
 class PartMapping(BaseModel):
     human_part: str = Field(description="e.g. 'arms (shoulder, elbow, wrist, hand)'")
@@ -62,17 +66,22 @@ region (head and face included) progresses together; mid-way it reads as one coh
 creature mid-stride, never a human with a complete animal head, never two overlapping bodies. Say \
 at which stage the posture goes from upright to four legs, and make that change gradual (a deepening \
 forward lean, hands reaching toward the ground).
+- Clothing: no clothing effects at all. Do not tear, rip, shred, burst, stretch or drop the \
+clothes, and do not mention fabric in the stages. Treat the clothes as part of the person's \
+surface: in each region, clothes and skin together turn straight into the {species}'s own natural \
+fur (its real colour, never the clothing's colour or pattern) at the same rate as the rest of that \
+region. The transformation goes straight from person to animal.
 - The stride never stops: describe how the person's arm and leg swing hands off into the animal's \
 limb sequence (which limbs move together) and, for the return, how it rises back onto two legs.
 - Be concrete and visual, not poetic. Keep each field under 90 words."""
 
 
 def plan_anatomy(client, human: HumanAnalysis, animal: AnimalAnalysis, model: str,
-                 percents=(25, 50, 75)) -> MorphAnatomy:
+                 percents=(25, 50, 75), rec: dict | None = None) -> MorphAnatomy:
     from .gemini import _structured
     text = ANATOMY_INSTRUCTIONS.format(
         species=animal.species, person=human.subject_appearance, action=human.action,
         direction=human.direction_of_motion, camera=human.camera,
         appearance=animal.appearance, gait=animal.gait,
         percents=", ".join(str(int(p)) for p in percents))
-    return _structured(client, model, [text], MorphAnatomy)
+    return _structured(client, model, [text], MorphAnatomy, rec)

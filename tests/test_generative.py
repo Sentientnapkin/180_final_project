@@ -286,6 +286,94 @@ def test_trim_crops_wide_clip_to_16_9():
         assert abs(i.width / i.height - 16 / 9) < 0.01, (i.width, i.height)
 
 
+def test_metrics_recorder():
+    import json as _json
+    from morph.generative.metrics import Metrics
+    with tempfile.TemporaryDirectory() as d:
+        m = Metrics(d, "run", {"x": 1})
+        with m.step("keyframe", "k1", model="img") as rec:
+            rec["usage"] = {"total_input_tokens": 10, "total_output_tokens": 5}
+        with m.step("keyframe", "k2", model="img") as rec:
+            rec["usage"] = {"total_input_tokens": 1, "total_output_tokens": 1}
+        m.skipped("keyframe", "k3")
+        try:
+            with m.step("segment", "a->b", model="omni", requested_seconds=3):
+                raise RuntimeError("boom")
+        except RuntimeError:
+            pass
+        with m.step("segment", "b->c", model="omni", requested_seconds=4):
+            pass
+        s = m._summary()
+        assert s["by_stage"]["keyframe"] == dict(count=3, ok=2, errors=0, reused=1,
+                                                 seconds=s["by_stage"]["keyframe"]["seconds"],
+                                                 mean_seconds=s["by_stage"]["keyframe"]["mean_seconds"])
+        assert s["by_stage"]["segment"]["errors"] == 1
+        assert s["tokens_by_model"]["img"] == {"total_input_tokens": 11, "total_output_tokens": 6}
+        assert s["generated_video_seconds"] == 4 and s["images_generated"] == 2
+        data = _json.load(open(os.path.join(d, "metrics.json")))
+        assert data["runs"][0]["steps"][3]["error"].startswith("RuntimeError")
+        # a second run on the same folder appends rather than overwrites
+        m2 = Metrics(d, "run")
+        with m2.step("stitch"):
+            pass
+        assert len(_json.load(open(os.path.join(d, "metrics.json")))["runs"]) == 2
+        rows = open(os.path.join(d, "metrics.csv")).read().strip().splitlines()
+        assert len(rows) == 1 + 6 and "input_tokens" in rows[0]
+
+
+def _ramp_video(path, n, progress, size=(160, 90)):
+    """Frames blending image A -> image B by progress[i] (0..1)."""
+    # smooth gradient (survives the metric's downscale + blur, unlike pixel noise)
+    a = np.repeat(np.tile(np.linspace(0, 255, size[0]), (size[1], 1))[..., None], 3, axis=2).astype(np.uint8)
+    b = 255 - a
+    vw = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), 24, size)
+    for i in range(n):
+        p = progress(i / (n - 1))
+        vw.write((a * (1 - p) + b * p).astype(np.uint8))
+    vw.release()
+    return a, b
+
+
+def test_segment_quality_detects_hold_then_pop():
+    from morph.generative.metrics import segment_quality
+    with tempfile.TemporaryDirectory() as d:
+        a, b = _ramp_video(os.path.join(d, "even.mp4"), 72, lambda t: t)
+        _ramp_video(os.path.join(d, "pop.mp4"), 72, lambda t: 0.0 if t < 0.8 else (t - 0.8) / 0.2)
+        cv2.imwrite(os.path.join(d, "a.png"), a)
+        cv2.imwrite(os.path.join(d, "b.png"), b)
+        even = segment_quality(os.path.join(d, "even.mp4"), os.path.join(d, "a.png"), os.path.join(d, "b.png"))
+        pop = segment_quality(os.path.join(d, "pop.mp4"), os.path.join(d, "a.png"), os.path.join(d, "b.png"))
+        assert even["progress_late_frac"] < 0.45 and pop["progress_late_frac"] > 0.9, (even, pop)
+        assert pop["progress_linearity_err"] > even["progress_linearity_err"] + 0.2
+        assert pop["pop_ratio"] > even["pop_ratio"]
+        assert even["endpoint_first_mad"] < 5 and even["endpoint_last_mad"] < 5
+
+
+def test_join_quality_flags_jump():
+    from morph.generative.metrics import join_quality
+    with tempfile.TemporaryDirectory() as d:
+        # smooth ramp for 2 s, then a hard jump at exactly 1 s
+        # frame 24 (t = 24/47) is the first frame after the jump -> join between frames 23 and 24
+        _ramp_video(os.path.join(d, "j.mp4"), 48,
+                    lambda t: t * 0.3 + (0.5 if t >= 24 / 47 - 1e-9 else 0))
+        j = join_quality(os.path.join(d, "j.mp4"), [1.0, 1.5], 24)
+        assert j[0]["spike_ratio"] > 5 and j[1]["spike_ratio"] < 2, j
+
+
+def test_no_clothing_effects_in_prompts():
+    tl = make_timeline(10, HUMAN)
+    keys = kf.schedule(tl, (33, 67))
+    texts = [s.prompt for s in kf.plan_segments(keys, HUMAN, ANIMAL, ANAT)]
+    texts += [kf.forward_step_prompt(HUMAN, ANIMAL, ANAT, 33, 0),
+              kf.return_step_prompt(HUMAN, ANIMAL, ANAT, 33, 67, keys[1]),
+              build_edit_prompt(HUMAN, ANIMAL, tl, anat=ANAT)]
+    for t in texts:
+        low = t.lower()
+        assert "no tearing" in low and "torn" not in low and "tears in" not in low, t
+    from morph.generative.anatomy import ANATOMY_INSTRUCTIONS, ANATOMY_VERSION
+    assert ANATOMY_VERSION >= 2 and "no clothing effects" in ANATOMY_INSTRUCTIONS.lower()
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in sorted(globals().items()):

@@ -108,3 +108,21 @@ python scripts/generative_morph.py refine --from outputs/gen1 "Make the morph ba
 ```
 
 Timeline overrides: `--morph-in 2 --full-animal 3.5 --morph-out 7 --full-human 9`. Tests: `python tests/test_generative.py` (offline; uses a fake client).
+
+### Metrics (`metrics.json`, `metrics.csv` in every output folder)
+
+Every `run`/`refine` adds an entry to `metrics.json` (earlier runs on the same folder are kept). `metrics.csv` has one row per step across all runs. Both are saved after every step, so a crash keeps what was recorded.
+
+* **Per step:**
+  * wall time, status (`ok`, `error` with message, `reused`, `loaded_plan`), model, token usage (input / output / thinking / cached), bytes, interaction id;
+  * keyframes: target %, source frame time, input image count, prompt length;
+  * segments: generation vs download time, requested vs actual duration, fps, resolution;
+  * uploads: upload time vs server processing time.
+* **Summary:** totals and means per stage, tokens per model, number of API calls, images and seconds of video generated.
+* **Quality heuristics** (grayscale, relative; use them to compare runs, not as absolute truth):
+  * `keyframes.step_mad`: how different each keyframe is from the previous one. Even steps mean even stages; a value near 0 means two stages collapsed into one.
+  * per segment:
+    * `endpoint_first_mad` / `endpoint_last_mad`: whether the clip really starts and ends on its keyframes (≈1–2 = anchored);
+    * `progress_late_frac`: share of the change in the last third (≈0.33 even, ≈1 hold-then-pop);
+    * `progress_linearity_err`, `max_progress_jump`, `pop_ratio`: other measures of uneven or sudden change.
+  * `joins`: change across each stitch boundary vs nearby frames (`spike_ratio` ≈1 = invisible).

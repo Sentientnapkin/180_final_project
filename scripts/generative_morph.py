@@ -45,7 +45,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from morph.generative import gemini  # noqa: E402
 from morph.generative import keyframes as kf  # noqa: E402
-from morph.generative.anatomy import MorphAnatomy, plan_anatomy  # noqa: E402
+from morph.generative.anatomy import ANATOMY_VERSION, MorphAnatomy, plan_anatomy  # noqa: E402
+from morph.generative.metrics import (Metrics, join_quality, keyframe_step_mad,  # noqa: E402
+                                      segment_quality, usage_dict, video_stats)
 from morph.generative.media import (extract_frames, max_timecode, pick_sharp_times,  # noqa: E402
                                     probe, side_by_side, trim_video)
 from morph.generative.plan import MorphPlan, make_timeline  # noqa: E402
@@ -56,7 +58,15 @@ def cmd_run(args):
     os.makedirs(args.out, exist_ok=True)
     t0 = time.time()
     log = lambda msg: print(f"[{time.time() - t0:6.1f}s] {msg}", flush=True)  # noqa: E731
+    M = Metrics(args.out, "run", {k: v for k, v in vars(args).items() if k != "fn"})
+    try:
+        _run(args, log, M)
+    finally:
+        M.print_summary(log)
+        log(f"metrics: {os.path.join(args.out, 'metrics.json')} and metrics.csv")
 
+
+def _run(args, log, M: Metrics):
     # ---- 1. prepare clips --------------------------------------------------------------
     hinfo = probe(args.human)
     avail = hinfo.duration - args.human_start
@@ -66,16 +76,22 @@ def cmd_run(args):
     if dur < 3:
         sys.exit(f"human clip must have >= 3 s after --human-start (has {avail:.1f} s)")
     aspect = hinfo.aspect_ratio if args.aspect == "auto" else args.aspect
-    human_clip = trim_video(args.human, os.path.join(args.out, "human_clip.mp4"),
-                            args.human_start, dur,
-                            crop_aspect=None if args.fit == "none" else aspect)
-    hc = probe(human_clip)
+    with M.step("prepare_human", source=f"{hinfo.width}x{hinfo.height}",
+                source_seconds=round(hinfo.duration, 3)) as rec:
+        human_clip = trim_video(args.human, os.path.join(args.out, "human_clip.mp4"),
+                                args.human_start, dur,
+                                crop_aspect=None if args.fit == "none" else aspect)
+        hc = probe(human_clip)
+        rec.update(output=f"{hc.width}x{hc.height}", seconds_out=round(hc.duration, 3))
     if args.fit == "none" and abs(hc.width / hc.height - (16 / 9 if aspect == "16:9" else 9 / 16)) > 0.02:
         log(f"warning: clip is {hc.width}x{hc.height}, generators output {aspect}; framing will not match")
     ainfo = probe(args.animal)
-    animal_clip = trim_video(args.animal, os.path.join(args.out, "animal_clip.mp4"),
-                             args.animal_start, min(ainfo.duration - args.animal_start, 60))
-    adur = probe(animal_clip).duration
+    with M.step("prepare_animal", source=f"{ainfo.width}x{ainfo.height}",
+                source_seconds=round(ainfo.duration, 3)) as rec:
+        animal_clip = trim_video(args.animal, os.path.join(args.out, "animal_clip.mp4"),
+                                 args.animal_start, min(ainfo.duration - args.animal_start, 60))
+        adur = probe(animal_clip).duration
+        rec["seconds_out"] = round(adur, 3)
     log(f"human clip {dur}s from {args.human_start}s; animal clip {adur:.1f}s")
 
     client = gemini.make_client()
@@ -88,15 +104,24 @@ def cmd_run(args):
             saved = json.load(f)
         plan = MorphPlan.model_validate(saved["analysis"])
         if saved.get("anatomy"):
-            anat = MorphAnatomy.model_validate(saved["anatomy"])
+            if saved.get("anatomy_version", 1) < ANATOMY_VERSION:
+                log("saved anatomy plan predates the current anatomy rules (e.g. clothing): re-planning")
+            else:
+                anat = MorphAnatomy.model_validate(saved["anatomy"])
         log(f"loaded plan from {args.plan}")
+        M.skipped("analysis", "human+animal", reason="loaded_plan", plan=args.plan)
     else:
         log(f"uploading clips for analysis ({args.analysis_model})")
-        human_file = gemini.upload_and_wait(client, human_clip)
-        animal_file = gemini.upload_and_wait(client, animal_clip)
-        human = gemini.analyze_human(client, human_file, dur, args.analysis_model, args.notes_human)
-        animal = gemini.analyze_animal(client, animal_file, adur, args.analysis_model,
-                                       args.notes_animal, human_action=human.action)
+        with M.step("upload", "human_clip") as rec:
+            human_file = gemini.upload_and_wait(client, human_clip, rec=rec)
+        with M.step("upload", "animal_clip") as rec:
+            animal_file = gemini.upload_and_wait(client, animal_clip, rec=rec)
+        with M.step("analysis", "human") as rec:
+            human = gemini.analyze_human(client, human_file, dur, args.analysis_model,
+                                         args.notes_human, rec=rec)
+        with M.step("analysis", "animal") as rec:
+            animal = gemini.analyze_animal(client, animal_file, adur, args.analysis_model,
+                                           args.notes_animal, human_action=human.action, rec=rec)
         plan = MorphPlan(human=human, animal=animal)
         log(f"human: {plan.human.action} (facing {plan.human.facing}) | "
             f"animal: {plan.animal.species} (facing {plan.animal.facing})")
@@ -111,39 +136,45 @@ def cmd_run(args):
         anat = None
     if anat is None and not args.no_anatomy:
         log("planning morph anatomy")
-        anat = plan_anatomy(client, plan.human, plan.animal, args.analysis_model, want)
+        with M.step("anatomy", ",".join(map(str, want))) as rec:
+            anat = plan_anatomy(client, plan.human, plan.animal, args.analysis_model, want, rec=rec)
         for st in anat.stages:
             log(f"  {st.percent}%: {st.description}")
+    elif anat is not None:
+        M.skipped("anatomy", ",".join(map(str, want)), reason="loaded_plan")
 
     tl = make_timeline(dur, plan.human, dict(morph_in=args.morph_in, full_animal=args.full_animal,
                                              morph_out=args.morph_out, full_human=args.full_human),
                        min_transition=args.min_transition)
     log(f"timeline: {tl.as_dict()}")
+    M.run["timeline"] = tl.as_dict()
 
     # ---- 3. reference frames -----------------------------------------------------------
     refs_dir = os.path.join(args.out, "refs")
     n = min(args.n_refs, gemini.MAX_REF_IMAGES_PER_SUBJECT)
-    if args.animal_times:
-        a_times = [float(x) for x in args.animal_times.split(",")][:n]
-        log(f"using animal reference times {a_times}")
-    else:
-        a_times = pick_sharp_times(animal_clip, n, plan.animal.reference_times_s)
-    if args.mirror_animal == "auto":
-        known = {plan.human.facing, plan.animal.facing} <= {"left", "right"}
-        mirror = known and plan.human.facing != plan.animal.facing
-    else:
-        mirror = args.mirror_animal == "yes"
-    if mirror:
-        log(f"mirroring animal reference frames (animal faces {plan.animal.facing}, "
-            f"person faces {plan.human.facing})")
-    if os.path.isdir(refs_dir):
-        for old in os.listdir(refs_dir):
-            os.remove(os.path.join(refs_dir, old))
-    animal_refs = extract_frames(animal_clip, a_times, refs_dir, "animal", mirror=mirror)
-    human_refs = []
-    if args.strategy == "reference":
-        h_times = pick_sharp_times(human_clip, n, plan.human.reference_times_s)
-        human_refs = extract_frames(human_clip, h_times, refs_dir, "human")
+    with M.step("reference_frames") as rec:
+        if args.animal_times:
+            a_times = [float(x) for x in args.animal_times.split(",")][:n]
+            log(f"using animal reference times {a_times}")
+        else:
+            a_times = pick_sharp_times(animal_clip, n, plan.animal.reference_times_s)
+        if args.mirror_animal == "auto":
+            known = {plan.human.facing, plan.animal.facing} <= {"left", "right"}
+            mirror = known and plan.human.facing != plan.animal.facing
+        else:
+            mirror = args.mirror_animal == "yes"
+        if mirror:
+            log(f"mirroring animal reference frames (animal faces {plan.animal.facing}, "
+                f"person faces {plan.human.facing})")
+        if os.path.isdir(refs_dir):
+            for old in os.listdir(refs_dir):
+                os.remove(os.path.join(refs_dir, old))
+        animal_refs = extract_frames(animal_clip, a_times, refs_dir, "animal", mirror=mirror)
+        human_refs = []
+        if args.strategy == "reference":
+            h_times = pick_sharp_times(human_clip, n, plan.human.reference_times_s)
+            human_refs = extract_frames(human_clip, h_times, refs_dir, "human")
+        rec.update(animal_times=a_times, mirrored=mirror, count=len(animal_refs) + len(human_refs))
 
     # ---- 4. prompt ---------------------------------------------------------------------
     keys, segs = [], []
@@ -167,12 +198,14 @@ def cmd_run(args):
         f.write(prompt + "\n")
     settings = dict(strategy=args.strategy, duration=dur, aspect_ratio=aspect,
                     resolution=args.resolution, model=args.model, task=args.task,
-                    analysis_model=args.analysis_model, human=os.path.abspath(args.human),
-                    animal=os.path.abspath(args.animal), human_start=args.human_start)
+                    analysis_model=args.analysis_model, image_model=args.image_model,
+                    human=os.path.abspath(args.human), animal=os.path.abspath(args.animal),
+                    human_start=args.human_start, stages=stages)
+    M.run["settings"] = settings
     with open(os.path.join(args.out, "plan.json"), "w") as f:
         json.dump(dict(analysis=plan.model_dump(), anatomy=anat.model_dump() if anat else None,
-                       timeline=tl.as_dict(), settings=settings, animal_refs=animal_refs,
-                       human_refs=human_refs,
+                       anatomy_version=ANATOMY_VERSION, timeline=tl.as_dict(), settings=settings,
+                       animal_refs=animal_refs, human_refs=human_refs,
                        keyframes=[vars(k) for k in keys]), f, indent=2)
     print("\n----- prompt -----\n" + prompt + "\n------------------\n")
     if args.dry_run or args.stop_after == "plan":
@@ -181,36 +214,50 @@ def cmd_run(args):
 
     # ---- 5. generate -------------------------------------------------------------------
     if args.strategy == "keyframes":
-        run_keyframes(args, client, log, keys, segs, plan, anat, human_clip, animal_refs,
+        run_keyframes(args, client, log, M, keys, segs, plan, anat, human_clip, animal_refs,
                       aspect, settings, dur)
         return
     if args.strategy == "edit":
         if human_file is None:
-            human_file = gemini.upload_and_wait(client, human_clip)
+            with M.step("upload", "human_clip") as rec:
+                human_file = gemini.upload_and_wait(client, human_clip, rec=rec)
         parts = gemini.build_edit_input(human_file, animal_refs, prompt)
     else:
         parts = gemini.build_reference_input(human_refs, animal_refs, prompt)
     log(f"generating with {args.model} ({args.strategy}, {dur}s, {aspect}, {args.resolution})")
-    inter = gemini.generate_video(client, parts, dur, aspect, args.resolution, args.task,
-                                  model=args.model)
     out_mp4 = os.path.join(args.out, "morph.mp4")
-    # record the interaction before downloading, so a failed download can be retried with `fetch`
-    result = dict(interactions=[_record(inter, out_mp4, None)], settings=settings)
-    _write_result(args.out, result)
-    log(f"generated interaction {inter.id}; downloading")
-    gemini.save_output_video(client, inter, out_mp4)
-    side_by_side(human_clip, out_mp4, os.path.join(args.out, "compare.mp4"))
+    with M.step("generate_video", args.strategy, model=args.model, requested_seconds=dur,
+                resolution=args.resolution, prompt_chars=len(prompt)) as rec:
+        t = time.perf_counter()
+        inter = gemini.generate_video(client, parts, dur, aspect, args.resolution, args.task,
+                                      model=args.model)
+        rec.update(generate_s=round(time.perf_counter() - t, 3), interaction_id=inter.id,
+                   usage=usage_dict(inter))
+        # record the interaction before downloading, so a failed download can be retried with `fetch`
+        result = dict(interactions=[_record(inter, out_mp4, None)], settings=settings)
+        _write_result(args.out, result)
+        log(f"generated interaction {inter.id}; downloading")
+        t = time.perf_counter()
+        gemini.save_output_video(client, inter, out_mp4, rec=rec)
+        rec["download_s"] = round(time.perf_counter() - t, 3)
+        rec.update({f"out_{k}": v for k, v in video_stats(out_mp4).items()})
+    with M.step("compare_video"):
+        side_by_side(human_clip, out_mp4, os.path.join(args.out, "compare.mp4"))
     log(f"done: {out_mp4} (compare.mp4 = input | output)")
 
 
-def run_keyframes(args, client, log, keys, segs, plan, anat, human_clip, animal_refs,
+def run_keyframes(args, client, log, M: Metrics, keys, segs, plan, anat, human_clip, animal_refs,
                   aspect, settings, dur):
     kdir = os.path.join(args.out, "keyframes")
     log(f"keyframes ({args.image_model}) at {[k.time for k in keys]}s")
     keys = kf.make_keyframes(client, keys, human_clip, animal_refs, plan.human, plan.animal,
                              anat, kdir, aspect, args.image_model, reuse=args.reuse_keyframes,
-                             log=log)
-    sheet = kf.contact_sheet(keys, os.path.join(kdir, "sheet.jpg"))
+                             log=log, metrics=M)
+    with M.step("contact_sheet"):
+        sheet = kf.contact_sheet(keys, os.path.join(kdir, "sheet.jpg"))
+    steps = keyframe_step_mad([k.path for k in keys])
+    M.quality("keyframes", "step_mad", values=dict(zip([f"{a.name}->{b.name}" for a, b in zip(keys, keys[1:])], steps)),
+              note="mean abs gray difference between neighbouring keyframes (lower = smaller steps)")
     log(f"keyframe sheet: {sheet}")
     if args.stop_after == "keyframes":
         log("stopping after keyframes; check them, replace any image by hand if needed, then "
@@ -228,16 +275,27 @@ def run_keyframes(args, client, log, keys, segs, plan, anat, human_clip, animal_
         if args.reuse_segments and os.path.exists(dst):
             sg.video = dst
             log(f"  reusing {os.path.basename(dst)}")
+            M.skipped("segment", f"{sg.start}->{sg.end}", requested_seconds=sg.seconds)
+            M.quality("segment", f"{sg.start}->{sg.end}",
+                      **segment_quality(dst, by_name[sg.start].path, by_name[sg.end].path))
         else:
             log(f"  segment {i + 1}/{len(segs)}: {sg.start} -> {sg.end} ({sg.seconds}s)")
             kf.generate_segment(client, sg, by_name[sg.start], by_name[sg.end], dst, aspect,
-                                args.resolution, args.model)
+                                args.resolution, args.model, metrics=M)
+            last = M.run["steps"][-1]
+            log(f"    {last['seconds']:.1f}s (generate {last.get('generate_s', 0):.1f}s, "
+                f"download {last.get('download_s', 0):.1f}s)")
         result["segments"].append(sg.as_dict())
         _write_result(args.out, result)   # progress survives a crash; use --reuse-segments
 
     w, h = (1280, 720) if aspect == "16:9" else (720, 1280)
-    out_mp4 = kf.stitch(human_clip, keys, segs, os.path.join(args.out, "morph.mp4"), (w, h),
-                        clip_duration=dur)
+    boundaries: list[float] = []
+    with M.step("stitch") as rec:
+        out_mp4 = kf.stitch(human_clip, keys, segs, os.path.join(args.out, "morph.mp4"), (w, h),
+                            clip_duration=dur, boundaries=boundaries)
+        rec.update({f"out_{k}": v for k, v in video_stats(out_mp4).items()})
+    M.quality("joins", "stitch", joins=join_quality(out_mp4, boundaries, 24),
+              note="spike_ratio = change across the join / median nearby change (~1 = invisible)")
     log(f"done: {out_mp4}")
 
 
@@ -277,15 +335,21 @@ def cmd_refine(args):
         result = json.load(f)
     s, last = result["settings"], result["interactions"][-1]
     client = gemini.make_client()
+    M = Metrics(args.src, "refine", dict(instruction=args.instruction, previous=last["id"]))
     print(f"refining interaction {last['id']}: {args.instruction!r}")
-    inter = gemini.generate_video(client, args.instruction, s["duration"], s["aspect_ratio"],
-                                  s["resolution"], previous_interaction_id=last["id"],
-                                  model=s["model"])
     k = len(result["interactions"])
     out_mp4 = os.path.join(args.src, f"morph_refine{k}.mp4")
-    result["interactions"].append(_record(inter, out_mp4, args.instruction))
-    _write_result(args.src, result)
-    gemini.save_output_video(client, inter, out_mp4)
+    with M.step("refine", f"refine{k}", model=s["model"], requested_seconds=s["duration"]) as rec:
+        t = time.perf_counter()
+        inter = gemini.generate_video(client, args.instruction, s["duration"], s["aspect_ratio"],
+                                      s["resolution"], previous_interaction_id=last["id"],
+                                      model=s["model"])
+        rec.update(generate_s=round(time.perf_counter() - t, 3), interaction_id=inter.id,
+                   usage=usage_dict(inter))
+        result["interactions"].append(_record(inter, out_mp4, args.instruction))
+        _write_result(args.src, result)
+        gemini.save_output_video(client, inter, out_mp4, rec=rec)
+    M.print_summary()
     print(f"saved {out_mp4}")
 
 
