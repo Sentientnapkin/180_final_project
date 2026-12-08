@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Wave metrics for beach-ceiling renders (full-clip animal replacement and reconstruction).
 
-Per clip: Region-3 background MSE vs source (R3 = complement of the widest corridor, so every
+Per clip: Region-3 background MSE and LPIPS vs source (R3 = complement of the widest corridor, so every
 variant is scored on the same untouched pixels), endpoint DINOv2-base CLS cosine vs source
-(frames 0-4, 45-48), foreground-cropped CLIP margin  sim("a photo of a <animal>") - sim("a photo
+(frames 0-4, 45-48; per-end targets src|abest for transition clips), foreground-cropped CLIP margin  sim("a photo of a <animal>") - sim("a photo
 of a human")  per frame and averaged over the midpoint latent chunks (frames 21-28), peak adjacent
-LPIPS(alex) jump + frame, and a rough generated-foreground centroid offset vs the runner.
-Clips not at 832x480 are resized (INTER_CUBIC) to 832x480 first; they are flagged.
+LPIPS(alex) jump + frame, a rough generated-foreground centroid offset vs the runner, foreground
+centroid acceleration spikes (+frame), and the % of foreground pixels outside hull(R2) (what an R3-only
+preservation composite would clip). Clips not at 832x480 are resized (INTER_CUBIC) to 832x480 first;
+they are flagged. --plot writes the per-frame CLIP margin curves (small multiples by label prefix).
 
-Usage: beach_wave_metrics.py --regions regions.npz --out metrics.json label=path.mp4[:animal] ...
+Usage: beach_wave_metrics.py --regions regions.npz --out metrics.json [--abest a.mp4] [--plot p.png]
+       label=path.mp4[:animal[:START,END]] ...   (START/END in {src, abest}; default src,src)
+       beach_wave_metrics.py --plot_only metrics.json --plot p.png
 """
 
 import argparse
@@ -20,7 +24,7 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from build_beach_bundle import TASK  # noqa: E402
+from build_beach_bundle import TASK, hull  # noqa: E402
 
 W, H, N = 832, 480, 49
 ENDPOINT = list(range(0, 5)) + list(range(45, 49))
@@ -42,12 +46,65 @@ def read_clip(path):
     return np.stack(frames[:N]), native
 
 
+def dilate_px(mask, radius):
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1,) * 2)
+    return cv2.dilate(mask.astype(np.uint8), k).astype(bool)
+
+
+# Categorical slots (fixed order) from the dataviz reference palette; gray for context lines.
+SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
+CONTEXT = "#b4b4b4"
+
+
+def plot_curves(results, path):
+    """Small multiples of the per-frame CLIP margin (animal - human). Panels group labels by the part
+    before the first '/', e.g. '1a/...', '1b/...', 'res/...'. Labels ending in '*' are drawn as gray context."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    groups = {}
+    for label, r in results.items():
+        if "clip_margin_curve" in r:
+            groups.setdefault(label.split("/", 1)[0], []).append((label.split("/", 1)[-1], r["clip_margin_curve"]))
+    fig, axes = plt.subplots(1, len(groups), figsize=(5.2 * len(groups), 3.8), sharey=True, squeeze=False)
+    for ax, (g, series) in zip(axes[0], groups.items()):
+        slot = 0
+        for name, curve in series:
+            ctx = name.rstrip().endswith("*")
+            color = CONTEXT if ctx else SERIES[slot % len(SERIES)]
+            slot += 0 if ctx else 1
+            ax.plot(range(len(curve)), curve, color=color, lw=1.2 if ctx else 2, label=name.rstrip(" *"),
+                    zorder=1 if ctx else 2)
+        ax.axhline(0, color="#666666", lw=0.8)
+        for x0, x1 in ((0, 4), (45, 48)):
+            ax.axvspan(x0, x1, color="#efefef", zorder=0)
+        ax.axvspan(21, 28, color="#f6f6f6", zorder=0)
+        ax.set_title(g, fontsize=11, color="#191919", loc="left")
+        ax.set_xlabel("frame (shaded: endpoint windows 0-4 / 45-48, midpoint 21-28)", fontsize=8, color="#666666")
+        ax.set_xlim(0, 48)
+        ax.grid(axis="y", color="#e6e6e6", lw=0.6)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        ax.legend(fontsize=7.5, frameon=False, loc="lower right")
+    axes[0][0].set_ylabel("CLIP margin: sim(animal) - sim(human)", fontsize=9, color="#191919")
+    fig.tight_layout()
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--regions", required=True)
-    p.add_argument("--out", required=True)
-    p.add_argument("clips", nargs="+")
+    p.add_argument("--regions")
+    p.add_argument("--out")
+    p.add_argument("--abest", help="A_best render, the endpoint target for ends marked 'abest'.")
+    p.add_argument("--plot", help="Write CLIP-margin curves PNG.")
+    p.add_argument("--plot_only", help="Existing metrics JSON to plot (skips scoring).")
+    p.add_argument("clips", nargs="*")
     args = p.parse_args()
+    if args.plot_only:
+        plot_curves(json.loads(Path(args.plot_only).read_text())["clips"], args.plot)
+        return
 
     import lpips
     import torch
@@ -61,6 +118,8 @@ def main():
     with np.load(args.regions) as z:
         r2, wide = z["r2"], z["wide"]
     r3 = ~(wide | r2)
+    r2_hull = np.stack([hull(r2[f]) for f in range(N)])
+    r3_t = torch.from_numpy(r3).to(dev)
     boxes = []
     for f in range(N):
         ys, xs = np.where(r2[f])
@@ -72,6 +131,7 @@ def main():
     clip_p = CLIPProcessor.from_pretrained("openai/clip-vit-base-patch32", revision="3d74acf9a28c67741b2f4f2ea7635f0aaf6f0268")
     clip = CLIPModel.from_pretrained("openai/clip-vit-base-patch32", revision="3d74acf9a28c67741b2f4f2ea7635f0aaf6f0268").to(dev).eval()
     lp = lpips.LPIPS(net="alex", verbose=False).to(dev).eval()
+    lp_sp = lpips.LPIPS(net="alex", spatial=True, verbose=False).to(dev).eval()
 
     def feat(o):
         return o if isinstance(o, torch.Tensor) else o.pooler_output
@@ -91,19 +151,34 @@ def main():
         b = clip_p(text=texts, padding=True, return_tensors="pt").to(dev)
         return normalize(feat(clip.get_text_features(**b)))
 
-    src_end = dino_cls(source[ENDPOINT])
+    targets = {"src": dino_cls(source[ENDPOINT])}
+    if args.abest:
+        targets["abest"] = dino_cls(read_clip(args.abest)[0][ENDPOINT])
+    src_t = torch.from_numpy(source).permute(0, 3, 1, 2).float() / 127.5 - 1
     results = {}
     for spec in args.clips:
         label, rest = spec.split("=", 1)
-        path, _, animal = rest.partition(":")
+        path, _, tail = rest.partition(":")
+        animal, _, ends = tail.partition(":")
         animal = animal or "lion"
+        start_ref, end_ref = (ends or "src,src").split(",")
         frames, native = read_clip(path)
         if len(frames) != N:
             results[label] = {"mp4": path, "error": f"{len(frames)} frames"}
             continue
         err = (frames.astype(np.float32) - source.astype(np.float32)) / 255
         r3_mse = float(np.mean((err ** 2).mean(-1)[r3]))
-        end_cos = (dino_cls(frames[ENDPOINT]) * src_end).sum(-1).cpu().numpy()
+        feats = dino_cls(frames[ENDPOINT])
+        end_cos = np.concatenate([(feats[:5] * targets[start_ref][:5]).sum(-1).cpu().numpy(),
+                                  (feats[5:] * targets[end_ref][5:]).sum(-1).cpu().numpy()])
+        # Region-3 LPIPS: spatial alex map at full res, averaged over R3 pixels.
+        r3_lp = []
+        with torch.inference_mode():
+            for i in range(0, N, 7):
+                x = torch.from_numpy(frames[i:i + 7]).permute(0, 3, 1, 2).to(dev, torch.float32) / 127.5 - 1
+                sp = lp_sp(x, src_t[i:i + 7].to(dev))[:, 0]
+                r3_lp.append(((sp * r3_t[i:i + 7]).sum((1, 2)) / r3_t[i:i + 7].sum((1, 2))).cpu().numpy())
+        r3_lpips = float(np.concatenate(r3_lp).mean())
         crops = [frames[f][y0:y1, x0:x1] for f, (x0, y0, x1, y1) in enumerate(boxes)]
         tf = clip_txt([f"a photo of a {animal}", "a photo of a human"])
         sims = torch.cat([clip_img(crops[i:i + 16]) for i in range(0, N, 16)]) @ tf.T
@@ -114,13 +189,25 @@ def main():
             jumps = lp(px[:-1], px[1:]).flatten().cpu().numpy()
         k = int(np.argmax(jumps))
         # Rough generated-foreground centroid: pixels inside R2 that differ strongly from the plate.
-        dx = []
+        dx, cxy, outside = [], [], []
         for f in range(N):
-            d = np.abs(frames[f].astype(np.int16) - plate[f].astype(np.int16)).max(-1) > 45
-            d &= r2[f]
-            d = cv2.morphologyEx(d.astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8)).astype(bool)
+            d0 = np.abs(frames[f].astype(np.int16) - plate[f].astype(np.int16)).max(-1) > 45
+            d0 = cv2.morphologyEx(d0.astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8)).astype(bool)
+            d = d0 & r2[f]
+            # Foreground spill that an R3-only composite would overwrite: changed pixels outside hull(R2)
+            # but within 48 px of it (far-field differences are sea/sky codec noise, not the subject).
+            ring = dilate_px(r2_hull[f], 48) & ~r2_hull[f]
+            outside.append(100.0 * float((d0 & ring).sum()) / max(1, int(d.sum())))
             if d.sum() > 500:
-                dx.append(np.where(d)[1].mean() - runner_cx[f])
+                ys, xs = np.where(d)
+                dx.append(xs.mean() - runner_cx[f])
+                cxy.append((xs.mean(), ys.mean()))
+            else:
+                cxy.append((np.nan, np.nan))
+        cxy = np.array(cxy)
+        acc = np.linalg.norm(cxy[2:] - 2 * cxy[1:-1] + cxy[:-2], axis=1)
+        acc_ok = np.where(np.isfinite(acc), acc, -1)
+        ka = int(np.argmax(acc_ok))
         results[label] = {
             "mp4": path,
             "animal": animal,
@@ -135,7 +222,18 @@ def main():
             "peak_lpips_frame": k + 1,
             "mean_lpips_jump": round(float(jumps.mean()), 4),
             "fg_centroid_dx_vs_runner_px_median": round(float(np.median(dx)), 1) if dx else None,
+            "r3_background_lpips": round(r3_lpips, 4),
+            "endpoint_targets": [start_ref, end_ref],
+            "endpoint_dino_cos_start_0_4": round(float(end_cos[:5].mean()), 4),
+            "endpoint_dino_cos_end_45_48": round(float(end_cos[5:].mean()), 4),
+            "centroid_accel_peak_px": round(float(acc_ok[ka]), 1),
+            "centroid_accel_peak_frame": ka + 1,
+            "centroid_accel_median_px": round(float(np.nanmedian(acc)), 2),
+            "fg_spill_outside_r2hull_pct_max": round(float(max(outside)), 2),
+            "fg_spill_outside_r2hull_frame": int(np.argmax(outside)),
         }
+    if args.plot:
+        plot_curves(results, args.plot)
     meta = {
         "r3_definition": "complement of (R2 U wide corridor) from regions.npz; MSE vs source frames, [0,1] scale",
         "r3_pct": round(100 * float(r3.mean()), 2),

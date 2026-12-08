@@ -28,9 +28,15 @@ DEFAULT_TRANSITIONS = ((5, 16), (29, 44))
 
 
 def load_masks(path, name, parser):
+    """(49,H,W) masks from a .npy, or from one array of an .npz given as 'file.npz:key'."""
     if path is None:
         return None
-    masks = np.load(path, allow_pickle=False)
+    file, sep, key = str(path).rpartition(':')
+    if sep and file.endswith('.npz'):
+        with np.load(file, allow_pickle=False) as z:
+            masks = z[key]
+    else:
+        masks = np.load(path, allow_pickle=False)
     if masks.shape != (FRAMES, HEIGHT, WIDTH):
         parser.error(f'{name} must have shape {(FRAMES, HEIGHT, WIDTH)}')
     return masks.astype(bool)
@@ -104,7 +110,7 @@ def main():
     parser.add_argument('--transition_feather', type=float, default=18.0,
                         help='Feather width in px outside the hull on transition frames (default: %(default)s).')
     parser.add_argument('--runner_masks', type=Path,
-                        help='Optional (49,H,W) runner masks .npy (default: task head|torso|limbs).')
+                        help='Optional (49,H,W) runner masks .npy or file.npz:key (default: task head|torso|limbs).')
     parser.add_argument('--lion_masks', type=Path,
                         help='Optional (49,H,W) lion masks .npy (default: complement of the task background, '
                              'which covers the dilated runner+animal union).')
@@ -113,11 +119,16 @@ def main():
                              '--shadow_down_px downward).')
     parser.add_argument('--shadow_down_px', type=int, default=40,
                         help='Synthetic shadow band height when --shadow_masks is absent (default: %(default)s).')
+    parser.add_argument('--no_task_background', action='store_true',
+                        help='On transition frames restore everywhere outside the wide region, not only where '
+                             'the task background mask is set (use with explicit --lion_masks/--shadow_masks).')
     parser.add_argument('--save_region', type=Path, help='Optional .npy to save the per-frame wide regions.')
     parser.add_argument('--eval_task', help='Study task ID; if set, score raw and preserved clips.')
     parser.add_argument('--eval_dir', type=Path,
                         help='Eval output dir (default: <output dir>/eval_<output stem>).')
     args = parser.parse_args()
+    if args.no_task_background and not args.transition:
+        parser.error('--no_task_background needs explicit --transition ranges')
     if args.feather <= 0 or args.transition_feather <= 0:
         parser.error('feather values must be positive')
     if args.hull_dilate_px < 0 or args.shadow_down_px < 0:
@@ -148,7 +159,8 @@ def main():
             union = runner[i] | lion[i]
             union |= shadow[i] if shadow is not None else shift_down(union, args.shadow_down_px)
             regions[i] = wide_region(union, args.hull_dilate_px)
-            weight = outside_weight(~regions[i] & background[i], args.transition_feather)[..., None]
+            keep = ~regions[i] if args.no_task_background else ~regions[i] & background[i]
+            weight = outside_weight(keep, args.transition_feather)[..., None]
             stats.append(float((~regions[i]).mean()))
         elif any(first <= i <= last for first, last in ENDPOINT_LOCKS):
             frames[i] = source[i]

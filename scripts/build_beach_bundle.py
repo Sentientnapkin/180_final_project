@@ -11,8 +11,12 @@ Two subcommands:
 * ``bundle``: write a VACE bundle (existing ``morph_study_bundle`` format) for one variant:
   ``recon`` (source, mask 0 everywhere), ``corridor`` (clean plate, R2 corridor = 255 / RGB 128),
   ``wide`` (corridor + expanded vertical ground-contact band), ``sparse`` (corridor, with the
-  eroded animal composite locked on a few single frames). Mask invariants are asserted
-  (0 = preserve, 255 = generate, RGB under 255 == 128) before writing.
+  eroded animal composite locked on a few single frames), ``transition`` (Wave 1B: corridor
+  plus lock windows taken from the source runner, an A_best render, or a hybrid anchor; see
+  --locks). Mask invariants are asserted (0 = preserve, 255 = generate, RGB under 255 == 128)
+  and multi-frame lock windows must snap to the Wan2.1 13-slot latent grid.
+* ``hybrid``: build a posed/warped mid-transition hybrid anchor (runner legs + forward-pitched
+  torso + A_best lion head/mane/forelimbs) for one frame; writes an RGB+alpha .npz and a preview.
 
 All arrays are RGB uint8. Reference PNGs are RGBA read through PIL (no BGR swap).
 """
@@ -60,6 +64,24 @@ PROMPTS = {
                 "coat, paws striking the wet sand and kicking up small sprays, soft contact shadows and "
                 "reflections on the sand, overcast sky and gentle ocean waves behind it."),
 }
+_LION = ("a photorealistic adult male lion with a tan coat and dark mane")
+_MAN = "a man in a dark blue hoodie and black shorts"
+_SCENE = ("side view, steady tracking camera, wet sandy beach at sunrise, feet and paws striking the "
+          "wet sand with soft contact shadows and reflections, overcast sky and gentle ocean waves behind.")
+PROMPTS.update({
+    "forward": (f"{_MAN.capitalize()} runs to the right along a wet sandy beach; mid-stride he leans forward, "
+                f"drops onto all fours and keeps running as {_LION} in a natural four-legged gallop, one "
+                f"continuous shot, {_SCENE}"),
+    "reverse": (f"{_LION.capitalize()} runs to the right along a wet sandy beach; mid-stride it rises onto its "
+                f"hind legs and keeps running upright as {_MAN} with a natural running stride, one continuous "
+                f"shot, {_SCENE}"),
+    "roundtrip": (f"{_MAN.capitalize()} runs to the right along a wet sandy beach; he leans forward and runs "
+                  f"on all fours as {_LION} in a natural gallop, then rises again and finishes the run "
+                  f"upright as the man, one continuous shot, {_SCENE}"),
+})
+# Wan2.1 latent slots: 0 = frame 0, then 4-frame chunks 1-4 ... 45-48.
+LATENT_STARTS = {0} | set(range(1, FRAMES, 4))
+LATENT_ENDS = {0} | set(range(4, FRAMES, 4))
 
 
 def kernel(radius):
@@ -329,12 +351,150 @@ def cmd_audit(args):
     print(json.dumps({"audit": str(out / "step1_audit.json")}))
 
 
+def read_mp4(path):
+    cap = cv2.VideoCapture(str(path))
+    frames = []
+    while True:
+        ok, f = cap.read()
+        if not ok:
+            break
+        frames.append(cv2.cvtColor(f, cv2.COLOR_BGR2RGB))
+    cap.release()
+    frames = np.stack(frames)
+    if frames.shape != (FRAMES, HEIGHT, WIDTH, 3):
+        raise ValueError(f"{path}: expected {(FRAMES, HEIGHT, WIDTH, 3)}, got {frames.shape}")
+    return frames
+
+
+def animal_fg(frames, plate, threshold=45):
+    """Generated animal silhouette per frame: largest component of |render - clean plate| > threshold."""
+    out = np.zeros(frames.shape[:3], bool)
+    for f in range(len(frames)):
+        d = np.abs(frames[f].astype(np.int16) - plate[f].astype(np.int16)).max(-1) > threshold
+        d = cv2.morphologyEx(d.astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        d = cv2.morphologyEx(d, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+        n, lab, stats, _ = cv2.connectedComponentsWithStats(d)
+        if n > 1:
+            out[f] = lab == 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    return out
+
+
+def parse_locks(spec):
+    """'0-4:src,41-48:abest,21:abest_fg' -> [(first, last, mode)]; windows must snap to latent slots."""
+    locks = []
+    for item in spec.split(","):
+        rng, mode = item.split(":")
+        first, _, last = rng.partition("-")
+        first, last = int(first), int(last or first)
+        if mode not in ("src", "abest", "abest_fg", "hybrid"):
+            raise ValueError(f"unknown lock mode {mode}")
+        if first != last and (first not in LATENT_STARTS or last not in LATENT_ENDS):
+            raise ValueError(f"lock window {first}-{last} does not snap to the 13-slot latent grid")
+        locks.append((first, last, mode))
+    return locks
+
+
+def transition_bundle(task, r2, args):
+    """Corridor (R2 generated, R3 = clean plate) + lock windows.
+
+    src      : whole frame = source runner frame, mask 0.
+    abest    : whole frame = A_best render frame, mask 0.
+    abest_fg : A_best animal silhouette eroded by --erode_px preserved; rest of R2 generated.
+    hybrid   : --hybrid anchor RGB where alpha > 0.5, eroded by --erode_px, preserved.
+    """
+    video = task["clean_plate"].copy()
+    mask = np.where(r2, GENERATE_MASK, PRESERVE_MASK).astype(np.uint8)
+    video[r2] = GRAY_UINT8
+    locks = parse_locks(args.locks)
+    abest = read_mp4(args.abest) if any(m.startswith("abest") for _, _, m in locks) else None
+    fg = animal_fg(abest, task["clean_plate"]) if any(m == "abest_fg" for _, _, m in locks) else None
+    hyb = np.load(args.hybrid) if any(m == "hybrid" for _, _, m in locks) else None
+    report = []
+    for first, last, mode in locks:
+        for f in range(first, last + 1):
+            if mode in ("src", "abest"):
+                video[f] = task["source"][f] if mode == "src" else abest[f]
+                mask[f] = PRESERVE_MASK
+                continue
+            if mode == "abest_fg":
+                rgb, keep = abest[f], erode(fg[f], args.erode_px)
+            else:
+                if int(hyb["frame"]) != f:
+                    raise ValueError(f"hybrid anchor is for frame {int(hyb['frame'])}, not {f}")
+                rgb, keep = hyb["rgb"], erode(hyb["alpha"] > 0.5, args.erode_px)
+            video[f][keep] = rgb[keep]
+            mask[f][keep] = PRESERVE_MASK
+            report.append({"frame": f, "mode": mode, "locked_px": int(keep.sum())})
+    return video, mask, PROMPTS[args.prompt], {"locks": locks, "partial_locks": report}
+
+
+def cmd_hybrid(args):
+    """Posed/warped hybrid anchor: runner legs in place, upper body pitched forward about the hip,
+    head replaced by the A_best lion's front (head, mane, forelimbs), forepaws on the foot line."""
+    task = load_task()
+    f = args.frame
+    src, plate = task["source"][f], task["clean_plate"][f]
+    head, torso, limbs = task["head"][f], task["torso"][f], task["limbs"][f]
+    runner = head | torso | limbs
+    ys, xs = np.where(torso)
+    hip_y = int(np.percentile(ys, 95))
+    hip_x = float(xs[ys >= hip_y - 10].mean())
+    foot_y = int(np.where(runner)[0].max())
+    lower = limbs & (np.arange(HEIGHT)[:, None] >= hip_y - 12)
+    upper = torso & ~lower  # torso only; head and arms are dropped (the lion front replaces them)
+    rot = cv2.getRotationMatrix2D((hip_x, float(hip_y)), -args.tilt_deg, 1.0)  # negative = top pitches right
+    up_rgb = cv2.warpAffine(src, rot, (WIDTH, HEIGHT), flags=cv2.INTER_LINEAR)
+    up_a = cv2.warpAffine(upper.astype(np.float32), rot, (WIDTH, HEIGHT), flags=cv2.INTER_LINEAR)
+    abest = read_mp4(args.abest)
+    lion = animal_fg(abest[f:f + 1], task["clean_plate"][f:f + 1])[0]
+    lys, lxs = np.where(lion)
+    lx0, lx1 = lxs.min(), lxs.max()
+    front = lion & (np.arange(WIDTH)[None, :] >= lx0 + args.front_frac * (lx1 - lx0))
+    fys, fxs = np.where(front)
+    # Translate the lion front so its rear edge overlaps the pitched torso's leading top and its
+    # lowest forepaw pixel sits on the runner's foot line.
+    tys, txs = np.where(up_a > 0.5)
+    shoulder_x = float(np.percentile(txs, 80))
+    dx = shoulder_x - args.overlap_px - fxs.min()
+    dy = foot_y - fys.max()
+    shift = np.float32([[1, 0, dx], [0, 1, dy]])
+    fr_rgb = cv2.warpAffine(abest[f], shift, (WIDTH, HEIGHT), flags=cv2.INTER_LINEAR)
+    fr_a = cv2.warpAffine(front.astype(np.float32), shift, (WIDTH, HEIGHT), flags=cv2.INTER_LINEAR)
+    # Feather the lion front's rear seam so it blends into the torso.
+    seam = np.clip((np.arange(WIDTH)[None, :] - (fxs.min() + dx)) / max(args.seam_px, 1), 0, 1)
+    fr_a = fr_a * seam
+    out = plate.astype(np.float32)
+    for rgb, a in ((src, lower.astype(np.float32)), (up_rgb, up_a), (fr_rgb, fr_a)):
+        a = cv2.GaussianBlur(a, (0, 0), 1.0)[..., None]
+        out = rgb.astype(np.float32) * a + out * (1 - a)
+    alpha = np.clip(lower + (up_a > 0.5) + (fr_a > 0.5), 0, 1).astype(np.float32)
+    alpha = cv2.morphologyEx(alpha, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    rgb = np.clip(out, 0, 255).astype(np.uint8)
+    np.savez_compressed(args.out, rgb=rgb, alpha=alpha, frame=f)
+    preview = rgb.copy()
+    edge = (alpha > 0.5) & ~erode(alpha > 0.5, 2)
+    lock = erode(alpha > 0.5, args.erode_px)
+    lock_edge = lock & ~erode(lock, 2)
+    preview[edge] = (255, 0, 0)
+    preview[lock_edge] = (0, 255, 0)
+    side = np.concatenate([src, abest[f], preview], 1)
+    cv2.imwrite(str(Path(args.out).with_suffix(".jpg")), cv2.cvtColor(side, cv2.COLOR_RGB2BGR))
+    info = {"frame": f, "tilt_deg": args.tilt_deg, "hip_xy": [round(hip_x, 1), hip_y], "foot_y": foot_y,
+            "lion_front_frac": args.front_frac, "lion_shift_px": [round(float(dx), 1), round(float(dy), 1)],
+            "overlap_px": args.overlap_px, "seam_px": args.seam_px, "alpha_px": int((alpha > 0.5).sum()),
+            "lock_px_eroded": int(lock.sum()), "erode_px": args.erode_px}
+    print(json.dumps(info))
+
+
 def cmd_bundle(args):
     task = load_task()
     with np.load(args.regions) as z:
         r2, wide = z["r2"], z["wide"]
     reg, _ = regions(task, args.animal) if args.variant == "sparse" else (None, None)
-    if args.variant == "recon":
+    extra = {}
+    if args.variant == "transition":
+        video, mask, prompt, extra = transition_bundle(task, r2, args)
+    elif args.variant == "recon":
         video = task["source"].copy()
         mask = np.full((FRAMES, HEIGHT, WIDTH), PRESERVE_MASK, np.uint8)
         prompt = PROMPTS["runner"]
@@ -359,7 +519,8 @@ def cmd_bundle(args):
     write_bundle(args.out, video, mask, f"beach-{args.variant}-{args.animal}", prompt)
     print(json.dumps({"bundle": args.out, "variant": args.variant, "animal": args.animal,
                       "generate_pct": round(100 * float((mask == GENERATE_MASK).mean()), 2),
-                      "prompt": prompt}))
+                      "fully_locked_frames": [int(f) for f in range(FRAMES) if not (mask[f] == GENERATE_MASK).any()],
+                      "prompt": prompt, **extra}))
 
 
 def main():
@@ -368,14 +529,27 @@ def main():
     a = sub.add_parser("audit")
     a.add_argument("--out", required=True)
     b = sub.add_parser("bundle")
-    b.add_argument("--variant", choices=("recon", "corridor", "wide", "sparse"), required=True)
+    b.add_argument("--variant", choices=("recon", "corridor", "wide", "sparse", "transition"), required=True)
     b.add_argument("--animal", choices=tuple(REFERENCES), default="lion")
     b.add_argument("--regions", required=True, help="regions.npz from the audit.")
     b.add_argument("--lock_frames", default="0,24,48", help="Sparse single-frame animal locks.")
     b.add_argument("--erode_px", type=int, default=10)
+    b.add_argument("--locks", help="transition: e.g. '0-4:src,41-48:abest' (modes src|abest|abest_fg|hybrid).")
+    b.add_argument("--abest", help="transition: A_best render MP4 (832x480, 49 f).")
+    b.add_argument("--hybrid", help="transition: hybrid anchor .npz from the hybrid subcommand.")
+    b.add_argument("--prompt", choices=tuple(PROMPTS), default="forward", help="transition prompt key.")
     b.add_argument("--out", required=True)
+    h = sub.add_parser("hybrid")
+    h.add_argument("--abest", required=True)
+    h.add_argument("--frame", type=int, default=20)
+    h.add_argument("--tilt_deg", type=float, default=35.0)
+    h.add_argument("--front_frac", type=float, default=0.5, help="Lion front = x beyond this bbox fraction.")
+    h.add_argument("--overlap_px", type=int, default=30)
+    h.add_argument("--seam_px", type=int, default=24)
+    h.add_argument("--erode_px", type=int, default=8)
+    h.add_argument("--out", required=True)
     args = parser.parse_args()
-    return cmd_audit(args) if args.cmd == "audit" else cmd_bundle(args)
+    return {"audit": cmd_audit, "bundle": cmd_bundle, "hybrid": cmd_hybrid}[args.cmd](args)
 
 
 if __name__ == "__main__":
