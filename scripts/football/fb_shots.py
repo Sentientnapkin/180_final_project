@@ -77,8 +77,9 @@ def video_prompts(shot):
          f"speed. {cam}")
     move = ("dropping from two legs onto a four-legged gallop" if s.get("reverse")
             else "rising from a four-legged gallop onto two legs")
-    m = (f"One single creature only, visibly part {short}: a {short} head and {fur} fur on a football player's body "
-         f"in {s['kit']}, {move} and running at full speed, short {fur} fur receding cleanly under the helmet. {cam}")
+    m = (f"One single body only, mid-transformation: the same running {short} {move}, its {fur} fur receding and its "
+         f"shoulders, arms and legs lengthening into one football player in {s['kit']}, one continuous body in one "
+         f"place, nobody on its back, no second figure. {cam}")
     a = (f"One single animal only: {desc} sprints in a natural four-legged gallop, paws pounding the turf. {cam}")
     neg = ("two bodies, second animal, person riding an animal, rider, duplicate head, detached limbs, transparent "
            "ghost, pasted cutout, sideways sliding paws, cartoon, mascot costume, extra players, long red hair, "
