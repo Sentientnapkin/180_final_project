@@ -17,6 +17,13 @@ Region 2 (R2 itself keeps the edit).
           and <out>/candidates_k{i}.jpg
   select: --pick 1:s0_st1.0,2:s1_st1.0,... -> <out>/k0..k5.png + <out>/keyframes_sheet.jpg + keyframes.json
 Timings: 49f k=(0,13,21,28,37,48); 81f k=(0,21,37,44,61,80).
+--scene road (49f only): replacement-dev-gait task + wave3_5/road_aligned/regions_road.npz (lion footprint
+from the facing-matched, left-walking lion anchor); runner in a black t-shirt moving LEFT on a sunny asphalt road.
+--mirror: edit the horizontally mirrored plate + mask with "to the right" prompts and mirror the result back
+(Qwen-Image-Edit ignores "to the left" and draws right-facing lions/runners); the road set uses it for a left-facing subject.
+--base source: use the source frame (runner visible) instead of the clean plate as the edit image. Qwen-Image-Edit
+also reads the edit image as its visual reference, so the creature inherits the runner's facing and pose; the
+mask still covers the whole runner (R1) and the result is blended onto the clean plate as before.
 """
 import argparse
 import json
@@ -35,6 +42,8 @@ SETS = {
     81: dict(task=BASE / "visual_experiments/track_a/wave3_5/beach81/task81.npz",
              regions=BASE / "visual_experiments/track_a/wave3_5/beach81/regions81.npz", idx=(0, 21, 37, 44, 61, 80)),
 }
+ROAD = dict(task=BASE / "inputs_mirror/repo/data/study/replacement-dev-gait/task.npz",
+            regions=BASE / "visual_experiments/track_a/wave3_5/road_aligned/regions_road.npz", idx=(0, 13, 21, 28, 37, 48))
 MODEL = "models--Qwen--Qwen-Image-Edit"
 KEEP = ("Keep the camera, framing, horizon, beach, sea, sky and clouds unchanged. "
         "Strongly backlit by the low coastal sun behind the subject: bright golden rim light along the "
@@ -61,8 +70,30 @@ NEGATIVE = ("two bodies, second person, man riding a lion, rider, person next to
             "extra limbs, extra heads, cartoon, painting, deformed anatomy, changed background, cropped, blurry")
 
 
-def load(timing):
-    s = SETS[timing]
+ROAD_KEEP = ("Keep the camera, framing, asphalt road, road markings, rocky hillside, shrubs and trees unchanged. "
+             "Bright midday sunlight from above, crisp contact shadow on the asphalt. Photorealistic photo.")
+ROAD_LION = ("Inside the masked area add exactly one photorealistic adult male lion with a tan coat and a dark "
+             "mane, filling the masked area, side view, head on the {DIR}, walking and running to the {dir} in a natural "
+             "four-legged stride, all four legs visible, paws on the asphalt. No person anywhere. ")
+ROAD_PROMPTS = {
+    1: ("Inside the masked area add exactly one creature caught halfway through transforming from a running man "
+        "in a black t-shirt and black shorts into a lion, side view, facing and moving to the {DIR}: a lion head with "
+        "a growing golden mane on his shoulders, tawny fur spreading over his arms and back, hands thickening into "
+        "large lion paws, torso leaning forward into a low run, legs still human and mid-stride. The whole lion head "
+        "is visible. One head, one torso, a single body only. "),
+    2: ROAD_LION,
+    3: ROAD_LION,
+    4: ("Inside the masked area add exactly one creature caught halfway through transforming from a lion back "
+        "into a running man in a black t-shirt and black shorts, side view, facing and moving to the {DIR}, rising "
+        "from all fours: a lion head with a full golden mane on his shoulders, tawny fur still covering his arms, "
+        "large lion forepaws instead of hands lifting off the asphalt, torso lifting upright, hind legs pushing off "
+        "the road. The whole lion head is visible. One head, one torso, a single body only. "),
+}
+SCENE = {"beach": (PROMPTS, KEEP), "road": (ROAD_PROMPTS, ROAD_KEEP)}
+
+
+def load(timing, scene="beach"):
+    s = ROAD if scene == "road" else SETS[timing]
     with np.load(s["task"], allow_pickle=False) as t:
         src, plate = t["source"], t["clean_plate"]
     with np.load(s["regions"], allow_pickle=False) as r:
@@ -75,7 +106,7 @@ def bbox(m):
     return np.array([xs.min(), ys.min(), xs.max(), ys.max()], np.float32)
 
 
-def subject_mask(k, r1, lion, r2, mix=0.5):
+def subject_mask(k, r1, lion, r2, mix=0.5, top_pad=0):
     """Generate mask for key k at one frame (bool HxW), always inside R2."""
     h, w = r1.shape
     kern = lambda r: cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))  # noqa: E731
@@ -88,6 +119,8 @@ def subject_mask(k, r1, lion, r2, mix=0.5):
     else:
         box = (1 - mix) * bbox(r1) + mix * bbox(lion)
         box[3] = max(bbox(r1)[3], bbox(lion)[3])  # stay on the ground line
+        if top_pad > 0:
+            box[1] = max(0, min(box[1], bbox(r1)[1]) - top_pad)  # room above the runner's head (no clipped heads)
         x0, y0, x1, y1 = box.astype(int)
         m = np.zeros((h, w), np.uint8)
         rad = int(0.18 * (y1 - y0))
@@ -148,7 +181,8 @@ def label(img, text):
 
 
 def cmd_gen(args):
-    src, plate, r1, r2, lion, idx = load(args.timing)
+    src, plate, r1, r2, lion, idx = load(args.timing, args.scene)
+    prompts, keep = SCENE[args.scene]
     out = args.out / "candidates"
     out.mkdir(parents=True, exist_ok=True)
     pipe, snap = pipeline()
@@ -157,7 +191,7 @@ def cmd_gen(args):
     strengths = [float(x) for x in args.strengths.split(",")]
     for k in keys:
         f = idx[k]
-        m = subject_mask(k, r1[f], lion[f], r2[f], args.mix)
+        m = subject_mask(k, r1[f], lion[f], r2[f], args.mix, args.top_pad)
         show = src[f].copy()
         show[m & ~cv2.erode(m.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)] = (0, 255, 0)
         tiles = [label(show, f"source f{f} + mask")]
@@ -165,7 +199,15 @@ def cmd_gen(args):
         soft = cv2.GaussianBlur(m.astype(np.float32), (0, 0), 3)[..., None]
         for seed in seeds:
             for st in strengths:
-                raw = run_edit(pipe, Image.fromarray(plate[f]), mask, PROMPTS[k] + KEEP, seed, args.steps, st)
+                text = (prompts[k] + keep).replace("{DIR}", "RIGHT" if args.mirror else "LEFT") \
+                    .replace("{dir}", "right" if args.mirror else "left")
+                base = src[f] if args.base == "source" else plate[f]
+                if args.mirror:
+                    raw = run_edit(pipe, Image.fromarray(np.ascontiguousarray(base[:, ::-1])),
+                                   Image.fromarray(np.ascontiguousarray(np.asarray(mask)[:, ::-1])), text, seed,
+                                   args.steps, st)[:, ::-1]
+                else:
+                    raw = run_edit(pipe, Image.fromarray(base), mask, text, seed, args.steps, st)
                 blend = np.rint(raw * soft + plate[f] * (1 - soft)).astype(np.uint8)
                 comp = composite(blend, src[f], r2[f])
                 tag = f"s{seed}_st{st}{args.tag}"
@@ -181,7 +223,7 @@ def cmd_gen(args):
 
 
 def cmd_select(args):
-    src, _, _, _, _, idx = load(args.timing)
+    src, _, _, _, _, idx = load(args.timing, args.scene)
     pick = {int(p.split(":")[0]): p.split(":")[1] for p in args.pick.split(",")}
     out = args.out
     Image.fromarray(src[idx[0]]).save(out / "k0.png")
@@ -191,7 +233,7 @@ def cmd_select(args):
     tiles = [label(np.asarray(Image.open(out / f"k{i}.png").convert("RGB")), f"k{i}  f{idx[i]}") for i in range(6)]
     sheet = np.concatenate([np.concatenate(tiles[:3], 1), np.concatenate(tiles[3:], 1)], 0)
     cv2.imwrite(str(out / "keyframes_sheet.jpg"), cv2.cvtColor(sheet, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 90])
-    meta = {"timing": args.timing, "frames": list(idx), "picked": pick, "editor": "Qwen/Qwen-Image-Edit (QwenImageEditInpaintPipeline, mask = R2)",
+    meta = {"timing": args.timing, "frames": list(idx), "picked": pick, "scene": args.scene, "editor": "Qwen/Qwen-Image-Edit (QwenImageEditInpaintPipeline, mask = R2)",
             "r3_composite": "source R3 with 18 px feather outside R2",
             "paths": {f"k{i}": str(out / f"k{i}.png") for i in range(6)}}
     (out / "keyframes.json").write_text(json.dumps(meta, indent=2))
@@ -205,15 +247,24 @@ def main():
         p = sub.add_parser(name)
         p.add_argument("--timing", type=int, choices=(49, 81), required=True)
         p.add_argument("--out", type=Path, required=True)
+        p.add_argument("--scene", choices=("beach", "road"), default="beach", help="road: 49f only")
     sub.choices["gen"].add_argument("--seeds", default="0,1,2")
     sub.choices["gen"].add_argument("--keys", default="2,3,1,4")
     sub.choices["gen"].add_argument("--steps", type=int, default=40)
     sub.choices["gen"].add_argument("--strengths", default="1.0")
     sub.choices["gen"].add_argument("--mix", type=float, default=0.5,
                                     help="k1/k4 box: 0 = runner box, 1 = lion-footprint box")
+    sub.choices["gen"].add_argument("--top-pad", type=int, default=0,
+                                    help="k1/k4: raise the mask top to >= runner top + this many px (0 = original box)")
+    sub.choices["gen"].add_argument("--base", choices=("plate", "source"), default="plate",
+                                    help="edit image: clean plate (default) or the source frame (keeps runner facing)")
+    sub.choices["gen"].add_argument("--mirror", action="store_true",
+                                    help="edit the mirrored plate/mask and mirror back (left-facing subjects)")
     sub.choices["gen"].add_argument("--tag", default="", help="suffix for candidate names / sheets")
     sub.choices["select"].add_argument("--pick", required=True)
     args = ap.parse_args()
+    if args.scene == "road" and args.timing != 49:
+        ap.error("--scene road supports --timing 49 only")
     args.out.mkdir(parents=True, exist_ok=True)
     (cmd_gen if args.cmd == "gen" else cmd_select)(args)
 
