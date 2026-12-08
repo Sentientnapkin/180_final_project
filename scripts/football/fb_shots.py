@@ -201,10 +201,11 @@ def ow_shot(animal, team, kit, views, scene, facing, **kw):
 
 
 SIDE_R = "side view, head on the right, running to the right"
+SIDE_L = "side view, head on the left, running to the left"
 SHOTS.update({
     "uw_hl1_81w": ow_shot("husky", "Washington", "a purple number 1 jersey, gold football pants and a gold helmet",
-                          SIDE_R, "a sunny college football field with green turf, white yard lines and a purple "
-                          "sideline wall", "right"),
+                          SIDE_L, "a sunny college football field with green turf, white yard lines and a purple "
+                          "sideline wall", "left"),
     "cal_hl1_81w": ow_shot("golden bear", "Cal",
                            "a navy blue number 15 jersey with gold trim, navy football pants and a gold helmet", SIDE_R,
                            "a sunny college football field with green turf, white yard lines and a gold end zone",
