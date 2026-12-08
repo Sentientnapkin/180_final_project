@@ -27,6 +27,8 @@ from fb_shots import KEEP, RENDERS, SHOTS, key_prompt  # noqa: E402
 
 MIX = {0: 1.0, 1: 1.0, 2: 0.65, 3: 0.35, 4: 0.0}  # 1 = mascot footprint box, 0 = carrier box
 TOP_PAD = {0: 0, 1: 0, 2: 20, 3: 30, 4: 30}
+MIX_RT = {1: 0.5, 2: 1.0, 3: 1.0, 4: 0.2}  # round trip: k0/k5 are real frames, k2/k3 the animal
+TOP_PAD_RT = {1: 20, 2: 0, 3: 0, 4: 40}
 
 
 def load(shot):
@@ -46,7 +48,8 @@ def cmd_gen(a):
     pipe, snap = bkq.pipeline()
     for k in [int(x) for x in a.keys.split(",")]:
         f = s["idx"][k]
-        m = bkq.subject_mask(1, r1[f], fp[f], r2[f], MIX[k], TOP_PAD[k])
+        mix, pad = (MIX_RT, TOP_PAD_RT) if s.get("twoway") else (MIX, TOP_PAD)
+        m = bkq.subject_mask(1, r1[f], fp[f], r2[f], mix[k], pad[k])
         show = src[f].copy()
         show[m & ~cv2.erode(m.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)] = (0, 255, 0)
         tiles = [bkq.label(show, f"source f{f} + mask")]
@@ -87,6 +90,8 @@ def cmd_select(a):
     for k, tag in pick.items():
         shutil.copy(out / "candidates" / f"k{k}_{tag}.png", out / f"k{k}.png")
     Image.fromarray(src[s["idx"][5]]).save(out / "k5.png")
+    if s.get("twoway"):
+        Image.fromarray(src[s["idx"][0]]).save(out / "k0.png")
     tiles = [bkq.label(np.asarray(Image.open(out / f"k{i}.png").convert("RGB")), f"k{i} f{s['idx'][i]}") for i in range(6)]
     sheet = np.concatenate([np.concatenate(tiles[:3], 1), np.concatenate(tiles[3:], 1)], 0)
     cv2.imwrite(str(out / "keyframes_sheet.jpg"), cv2.cvtColor(sheet, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 90])

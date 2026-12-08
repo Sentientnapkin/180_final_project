@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Football bundles + persistent-engine renders (Recipe 2 mirrored for animal -> player).
+"""Football bundles + persistent-engine renders. Shots with twoway=True (81 f round trip player -> animal ->
+player) use the frontier's two-way beach recipe (no --one-way, k1 erosion 12, key tops, slots 0-1 + last
+endpoint anchoring, J3_RT81); the older 49 f shots use Recipe 2 mirrored for animal -> player:
 
 bundle: morph_envelope.py --one-way (k0 mascot keyframe locked on f0-4, real frames locked on the last group,
         interior k1..k4 keyframe locks), mascot footprint from the shot's assets as the animal box.
@@ -24,7 +26,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE.parent / "speed"))
-from fb_shots import ENDPOINT_ONEWAY, J3_ONEWAY, RENDERS, SHOTS, video_prompts  # noqa: E402
+from fb_shots import ENDPOINT_ONEWAY, ENDPOINT_RT81, J3_ONEWAY, J3_RT81, RENDERS, SHOTS, video_prompts  # noqa: E402
 
 
 def cmd_bundle(a):
@@ -34,11 +36,16 @@ def cmd_bundle(a):
     out = d / "bundles" / a.name
     kf = d / "keyframes"
     argv = ["--task", str(d / "assets/task.npz"), "--regions", str(d / "assets/regions.npz"), "--out", str(out),
-            "--lion-mask", f"{d / 'assets/regions.npz'}:animal_alpha", "--one-way", "--timing", a.timing or s["timing"],
+            "--lion-mask", f"{d / 'assets/regions.npz'}:animal_alpha", "--timing", a.timing or s["timing"],
             "--key-frames", a.key_frames or s["key_frames"], "--keyframes", *[str(kf / f"k{i}.png") for i in range(6)],
             "--facing", s["facing"], "--key-erode", a.key_erode]
-    if a.key_top:
-        argv += ["--key-top", a.key_top]
+    if not s.get("twoway"):
+        argv += ["--one-way"]
+    elif s.get("k1_erode_px"):
+        argv += ["--k1-erode-px", str(s["k1_erode_px"])]
+    key_top = a.key_top or s.get("key_top", "1,0.85,0.85,0.6")
+    if key_top:
+        argv += ["--key-top", key_top]
     rc = morph_envelope.main(argv)
     (out / "fb_bundle_cmd.json").write_text(json.dumps({"argv": argv}, indent=1))
     return rc
@@ -46,15 +53,16 @@ def cmd_bundle(a):
 
 def shot_argv(shot, bundle, seed, steps, cs=0.85, weights=None):
     h, m, an, neg = video_prompts(shot)
-    wfile = Path(bundle) / "j3_oneway.json"
+    rt = SHOTS[shot].get("twoway")
+    wfile = Path(bundle) / ("j3_rt81.json" if rt else "j3_oneway.json")
     if not wfile.exists() or weights:
-        wfile.write_text(json.dumps({"weights": weights or J3_ONEWAY}))
+        wfile.write_text(json.dumps({"weights": weights or (J3_RT81 if rt else J3_ONEWAY)}))
     return ["--bundle", f"{bundle}/bundle.npz", "--regions", f"{bundle}/regions.npz",
             "--task", str(RENDERS / shot / "assets/task.npz"), "--p_mode", "bg_end", "--xattn_blend", "j3",
             "--prompt_h", h, "--prompt_m", m, "--prompt_a", an, "--xattn_weights", str(wfile),
             "--animal_facing", SHOTS[shot]["facing"], "--conditioning-scale", str(cs), "--gpu", "0",
             "--width", "832", "--height", "480", "--steps", str(steps), "--no-teacache", "--cfg", "5.5",
-            "--seed", str(seed), "--negative-prompt", neg, "--endpoint_weights", ENDPOINT_ONEWAY,
+            "--seed", str(seed), "--negative-prompt", neg, "--endpoint_weights", ENDPOINT_RT81 if rt else ENDPOINT_ONEWAY,
             "--out_mp4", "/dev/null"]
 
 
@@ -96,7 +104,7 @@ def main():
     b.add_argument("--timing")
     b.add_argument("--key-frames")
     b.add_argument("--key-erode", default="7")
-    b.add_argument("--key-top", default="1,0.85,0.85,0.6")
+    b.add_argument("--key-top", help="default: the shot's key_top, else 1,0.85,0.85,0.6")
     w = sub.add_parser("worker")
     w.add_argument("--gpu", required=True)
     w.add_argument("--jobs", required=True)

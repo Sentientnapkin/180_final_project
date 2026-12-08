@@ -109,9 +109,12 @@ def main():
         animal = ANIMAL_TEXT[s["animal"]][1]
         label = a.label or a.run.name
         tl = s["timing"].split(",")
+        if s.get("twoway"):  # human_exit, animal_enter, animal_exit, human_enter
+            tl = [tl[1], tl[2]]
         cmd = [sys.executable, str(HERE.parent / "true_morph_gate.py"), "review", "--task", str(RENDERS / a.shot / "assets/task.npz"),
                "--regions", str(a.bundle / "regions.npz"), "--out", str(a.run / "review"), "--animal", animal,
-               "--windows", f"{max(0, int(tl[0]) - 4)}:{lock[0]}", "--animal-window", f"0:{tl[0]}",
+               "--windows", *(["0:" + tl[0], f"{tl[1]}:{lock[0]}"] if s.get("twoway") else [f"{max(0, int(tl[0]) - 4)}:{lock[0]}"]),
+               "--animal-window", f"{tl[0]}:{tl[1]}" if s.get("twoway") else f"0:{tl[0]}",
                f"{label}={a.run / 'out.mp4'}"]
         with open(a.run / "review.log", "w") as log:
             rc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT).returncode

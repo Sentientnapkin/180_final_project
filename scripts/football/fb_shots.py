@@ -29,6 +29,13 @@ SHOTS = {
                3: "three-quarter front view, running toward the camera", 4: "front view, running toward the camera"},
         mirror=(), scene="a sunny college football field with green turf, white yard lines and a purple sideline wall",
         facing="right"),
+    "cal_hl1": dict(
+        animal="golden bear", team="Cal",
+        kit="a navy blue number 15 jersey with gold trim, navy football pants and a gold helmet",
+        idx=(0, 10, 20, 28, 36, 48), key_frames="0-4,10,20,28,36,44-48", timing="16,44",
+        views={k: "side view, head on the right, running to the right" for k in range(5)},
+        mirror=(), scene="a sunny college football field with green turf, white yard lines and a gold end zone",
+        facing="right"),
 }
 
 KEEP = ("Keep the camera, framing, football field turf, yard lines, sideline, crowd and any other player unchanged. "
@@ -37,6 +44,8 @@ KEEP = ("Keep the camera, framing, football field turf, yard lines, sideline, cr
 
 def key_prompt(shot, k):
     s = SHOTS[shot]
+    if s.get("twoway"):
+        return key_prompt_rt(shot, k)
     desc, short, fur = ANIMAL_TEXT[s["animal"]]
     view = s["views"][k]
     if k in (0, 1):
@@ -60,6 +69,8 @@ def key_prompt(shot, k):
 def video_prompts(shot):
     """-> prompt_h, prompt_m, prompt_a, negative for the J-3way render."""
     s = SHOTS[shot]
+    if s.get("twoway"):
+        return video_prompts_rt(shot)
     desc, short, fur = ANIMAL_TEXT[s["animal"]]
     cam = f"Broadcast sports camera panning to follow the play on {s['scene']}, natural motion blur."
     h = (f"One single figure only: a {s['team']} football player in {s['kit']} carries the ball, running at full "
@@ -76,3 +87,68 @@ def video_prompts(shot):
 J3_ONEWAY = [[0, 0, 1]] * 5 + [[0, 0.3, 0.7], [0.05, 0.55, 0.4], [0.15, 0.6, 0.25], [0.35, 0.55, 0.1],
                                 [0.6, 0.4, 0.0], [0.8, 0.2, 0.0], [0.95, 0.05, 0.0], [1, 0, 0]]
 ENDPOINT_ONEWAY = "0,0,0,0,0,0,0,0,0,0,0,0,1"  # latent-anchor only the last slot (f45-48) to the real frames
+
+
+# ---------------- round trip (player -> animal -> player, 81 f), the frontier's two-way beach recipe -------------
+# 21 latent slots (slot s = f4s-3..4s). Real player f0-4, outbound morph ~f5-28, animal ~f29-48, return ~f49-72,
+# player f73-80 (pixel-locked to the real frames from f76 in fb_post). Smooth w_m ramps (frontier j3_k1smooth style).
+J3_RT81 = [[1, 0, 0], [1, 0, 0], [0.8, 0.2, 0], [0.55, 0.4, 0.05], [0.3, 0.55, 0.15], [0.15, 0.55, 0.3],
+           [0.05, 0.4, 0.55], [0, 0.2, 0.8], [0, 0.05, 0.95], [0, 0, 1], [0, 0, 1], [0, 0, 1], [0, 0.1, 0.9],
+           [0, 0.3, 0.7], [0.05, 0.5, 0.45], [0.15, 0.6, 0.25], [0.35, 0.55, 0.1], [0.6, 0.4, 0], [0.85, 0.15, 0],
+           [1, 0, 0], [1, 0, 0]]
+ENDPOINT_RT81 = ",".join(["1", "1"] + ["0"] * 18 + ["1"])  # slot-11-style fix scaled to 81 f: slots 0-1 + last only
+RT81 = dict(twoway=True, idx=(0, 16, 32, 44, 60, 80), key_frames="0-4,16,32,44,60,76-80", timing="4,30,46,72",
+            key_top="0.70,0.85,0.85,0.75", k1_erode_px=12)
+
+
+def rt_shot(animal, team, kit, view, scene, facing, **kw):
+    return dict(RT81, animal=animal, team=team, kit=kit, views={k: view for k in range(5)}, mirror=(), scene=scene,
+                facing=facing, **kw)
+
+
+SHOTS.update({
+    "uw_hl1_81": rt_shot("husky", "Washington", "a purple number 1 jersey, gold football pants and a gold helmet",
+                         "side view, head on the right, running to the right",
+                         "a sunny college football field with green turf, white yard lines and a purple sideline wall",
+                         "right"),
+    "cal_hl1_81": rt_shot("golden bear", "Cal",
+                          "a navy blue number 15 jersey with gold trim, navy football pants and a gold helmet",
+                          "side view, head on the right, running to the right",
+                          "a sunny college football field with green turf, white yard lines and a gold end zone",
+                          "right"),
+})
+
+
+def key_prompt_rt(shot, k):
+    s = SHOTS[shot]
+    desc, short, fur = ANIMAL_TEXT[s["animal"]]
+    view = s["views"][k]
+    if k in (2, 3):
+        return (f"Inside the masked area add exactly one {desc}, {view} across the green football field in a full "
+                f"four-legged gallop, all four legs visible, paws on the grass. Only the animal: no person, no helmet, "
+                f"no jersey. ")
+    if k == 1:
+        return (f"Inside the masked area add exactly one football player caught early in transforming into a {short}, "
+                f"{view}: {s['kit']}, his torso pitching forward and low toward the grass, {fur} fur spreading over his "
+                f"arms and neck, hands thickening into large {short} paws, a {short} muzzle pushing out from the "
+                f"helmet, legs still human mid-stride. One head, one torso, a single body only. ")
+    return (f"Inside the masked area add exactly one football player almost fully transformed back from a {short}, "
+            f"{view}, upright running stride: {s['kit']}, the whole head and helmet visible, a half-human face with "
+            f"a {short}'s muzzle and nose, short {fur} fur on the cheeks, neck and forearms, his hands still thick "
+            f"and furred, cleats mid-stride on the grass. No long hair. One head, one torso, a single body only. ")
+
+
+def video_prompts_rt(shot):
+    s = SHOTS[shot]
+    desc, short, fur = ANIMAL_TEXT[s["animal"]]
+    cam = f"Broadcast sports camera panning to follow the play on {s['scene']}, natural motion blur."
+    h = (f"One single figure only: a {s['team']} football player in {s['kit']} carries the ball, running at full "
+         f"speed. {cam}")
+    m = (f"One single creature only, visibly part {short}: a {short} muzzle and {fur} fur on a football player's "
+         f"body in {s['kit']}, thick furred forearms and paws, the body shifting between an upright run and a low "
+         f"four-legged gallop at full speed. {cam}")
+    a = (f"One single animal only: {desc} sprints in a natural four-legged gallop, paws pounding the turf. {cam}")
+    neg = ("two bodies, second animal, person riding an animal, rider, man next to an animal, duplicate head, "
+           "detached limbs, transparent ghost, pasted cutout, sideways sliding paws, cartoon, mascot costume, "
+           "extra players, long red hair, flowing hair, wig")
+    return h, m, a, neg
