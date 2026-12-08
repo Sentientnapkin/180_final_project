@@ -274,6 +274,15 @@ def check_envelope(env, progress, shadow=None, lion_boxes=None, padding=20, chun
             "generate_pct": round(100 * float(env.mean()), 3)}
 
 
+def one_way_progress(count, animal_exit, human_enter):
+    """Animal -> human only: progress 1 up to ``animal_exit``, smoothstep to 0 at ``human_enter``."""
+    if not 0 <= animal_exit < human_enter < count:
+        raise ValueError("invalid one-way timing")
+    t = np.arange(count, dtype=float)
+    p = np.clip((human_enter - t) / (human_enter - animal_exit), 0, 1)
+    return p * p * (3 - 2 * p)
+
+
 def keyed_progress(count, human_exit, animal_enter, animal_exit, human_enter):
     """Same clock as ``roundtrip_progress`` (smoothstep in / out), any 4n+1 length."""
     return roundtrip_progress(count, human_exit, animal_enter, animal_exit, human_enter)
@@ -331,7 +340,7 @@ def _read_mp4(path, count, shape):
 
 
 def build_bundle(task, regions, progress, keyframes=None, key_frames=None, lion=None, facing="right", padding=20,
-                 lean=0.25, key_erode=7, key_threshold=28, key_top=None):
+                 lean=0.25, key_erode=7, key_threshold=28, key_top=None, one_way=False):
     """-> video, mask, envelope, report. Endpoint key groups (first / last) lock the whole source
     frame; interior key frames lock the eroded keyframe subject (|k - plate| > threshold) inside the
     envelope; everything else is clean plate with the envelope generated."""
@@ -359,7 +368,7 @@ def build_bundle(task, regions, progress, keyframes=None, key_frames=None, lion=
     if groups:
         if groups[0][0] != 0 or groups[-1][-1] != n - 1:
             raise ValueError("first / last key groups must start at 0 and end at the last frame")
-        for f in groups[0] + groups[-1]:
+        for f in (groups[-1] if one_way else groups[0] + groups[-1]):  # one-way: k0 is the animal keyframe
             mask[f] = PRESERVE_MASK
             video[f] = source[f]
         if keyframes is not None:
@@ -372,7 +381,10 @@ def build_bundle(task, regions, progress, keyframes=None, key_frames=None, lion=
             tops = list(key_top) if key_top is not None else [1.0] * len(erode)
             if len(tops) != len(erode):
                 raise ValueError("one key_top fraction per interior key group")
-            for rgb, group, size, top in zip(keyframes[1:-1], groups[1:-1], erode, tops):
+            pairs = list(zip(keyframes[1:-1], groups[1:-1], erode, tops))
+            if one_way:  # lock the k0 animal subject (eroded like k1) on the first group
+                pairs.insert(0, (keyframes[0], groups[0], erode[0], 1.0))
+            for rgb, group, size, top in pairs:
                 if size <= 0:  # 0 = no lock for this key (frame stays generated)
                     continue
                 for f in group:
@@ -406,7 +418,10 @@ def main(argv=None):
     p.add_argument("--lion-mask", help="Static lion anchor mask: PNG, or file.npz:key ([H, W] or [N, H, W]).")
     p.add_argument("--lion-keyframe", help="F:path.png - static lion silhouette = |keyframe - clean_plate[F]| "
                    "(e.g. 21:k2.png); its box follows the runner's centre and ground line.")
-    p.add_argument("--timing", help="human_exit,animal_enter,animal_exit,human_enter (defaults per 49/81 f).")
+    p.add_argument("--timing", help="human_exit,animal_enter,animal_exit,human_enter (defaults per 49/81 f); "
+                   "with --one-way: animal_exit,human_enter.")
+    p.add_argument("--one-way", action="store_true", help="Animal -> human only (football): the first key group "
+                   "locks the k0 animal keyframe subject instead of the source; only the last group is source.")
     p.add_argument("--key-frames", help="Key groups k0..k5, e.g. 0-4,13,21,28,37,45-48 (defaults per 49/81 f).")
     p.add_argument("--keyframes", type=Path, nargs=6, help="k0..k5 PNGs; k1..k4 subjects are locked (eroded).")
     p.add_argument("--facing", choices=("left", "right"), default="right")
@@ -425,8 +440,12 @@ def main(argv=None):
     with np.load(args.regions, allow_pickle=False) as r:
         regions = {k: r[k] for k in r.files}
     n = len(task["source"])
-    timing = [int(v) for v in args.timing.split(",")] if args.timing else list(default_timing(n))
-    progress = keyed_progress(n, *timing)
+    if args.one_way:
+        timing = [int(v) for v in args.timing.split(",")]
+        progress = one_way_progress(n, *timing)
+    else:
+        timing = [int(v) for v in args.timing.split(",")] if args.timing else list(default_timing(n))
+        progress = keyed_progress(n, *timing)
     lion = None
     if args.lion_mp4:
         lion = animal_fg(_read_mp4(args.lion_mp4, n, task["source"].shape[1:]), task["clean_plate"])
@@ -451,7 +470,8 @@ def main(argv=None):
         erode[0] = args.k1_erode_px
     video, mask, env, report = build_bundle(task, regions, progress, keys, key_frames, lion, args.facing,
                                             args.padding, args.lean, erode if len(erode) > 1 else erode[0],
-                                            key_top=[float(v) for v in args.key_top.split(",")] if args.key_top else None)
+                                            key_top=[float(v) for v in args.key_top.split(",")] if args.key_top else None,
+                                            one_way=args.one_way)
     boxes = report.pop("boxes")
     args.out.mkdir(parents=True, exist_ok=True)
     direction = (lambda s: s.replace("to the right", f"to the {args.facing}"))
@@ -461,7 +481,7 @@ def main(argv=None):
                      "organic transition, bright golden rim light, natural motion blur")}
     write_bundle(args.out / "bundle.npz", video, mask, "wave3_5-envelope", args.prompt or direction(PROMPTS["roundtrip_single"]))
     write_npz(args.out / "regions.npz", **{**regions, "corridor": env})
-    settings = {"frames": n, "timing": timing, "key_frames": key_frames, "key_erode": args.key_erode, "k1_erode_px": args.k1_erode_px, "key_top": args.key_top, "facing": args.facing,
+    settings = {"frames": n, "timing": timing, "key_frames": key_frames, "key_erode": args.key_erode, "k1_erode_px": args.k1_erode_px, "key_top": args.key_top, "one_way": args.one_way, "facing": args.facing,
                 "padding": args.padding, "lean": args.lean, "keyframes": [str(k) for k in args.keyframes or []],
                 "progress": np.round(progress, 4).tolist(), "prompts": prompts, "invariants": report,
                 "envelope_params": np.round(boxes["params"], 1).tolist(),

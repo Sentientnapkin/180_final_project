@@ -98,11 +98,35 @@ ROAD_PROMPTS = {
         "large lion forepaws instead of hands lifting off the asphalt, torso lifting upright, hind legs pushing off "
         "the road. The whole lion head is visible. One head, one torso, a single body only. "),
 }
-SCENE = {"beach": (PROMPTS, KEEP), "road": (ROAD_PROMPTS, ROAD_KEEP)}
+FB_ROOT = BASE / "visual_experiments/frontier_r2/football/assets"
+FOOTBALL = dict(task=FB_ROOT / "task.npz", regions=FB_ROOT / "regions_kf.npz", idx=(0, 10, 20, 28, 36, 48))
+FB_KEEP = ("Keep the camera, framing, football field turf, yard lines, sideline, crowd and any other player unchanged. "
+           "Bright afternoon sunlight from above, crisp contact shadow on the grass. Photorealistic broadcast sports photo.")
+FB_HUSKY = ("Inside the masked area add exactly one photorealistic Siberian husky dog with a grey and white coat and "
+            "pointed ears, side view, head on the {DIR}, sprinting to the {dir} across the green football field in a "
+            "full four-legged gallop, all four legs visible, paws on the grass. No person anywhere. ")
+FB_PROMPTS = {  # football: animal -> player only (k0 husky ... k4 half-face player; k5 = real frame)
+    0: FB_HUSKY,
+    1: FB_HUSKY,
+    2: ("Inside the masked area add exactly one creature caught early in transforming from a Siberian husky into a "
+        "football player, side view, facing and moving to the {DIR}: a husky head and grey and white fur, the body "
+        "rising from all fours onto two legs, a purple jersey and gold football pants starting to form over the fur. "
+        "One head, one torso, a single body only. "),
+    3: ("Inside the masked area add exactly one creature halfway between a Siberian husky and a football player, "
+        "side view, running upright to the {DIR}: a husky head with pointed ears, grey and white fur on the arms and "
+        "neck, wearing a purple number 1 jersey and gold football pants, legs mid-stride. One head, one torso, a "
+        "single body only. "),
+    4: ("Inside the masked area add exactly one football player almost fully transformed back from a husky, side "
+        "view, running to the {DIR}: purple number 1 jersey, gold pants and a gold helmet, grey husky fur still on "
+        "the neck, wrists and hands, a short furry ruff under the helmet, black cleats mid-stride on the grass. The "
+        "whole head is visible. One head, one torso, a single body only. "),
+}
+FB_MIX = {0: 1.0, 1: 1.0, 2: 0.65, 3: 0.35, 4: 0.0}  # mask box: 1 = husky footprint, 0 = carrier box
+SCENE = {"beach": (PROMPTS, KEEP), "road": (ROAD_PROMPTS, ROAD_KEEP), "football": (FB_PROMPTS, FB_KEEP)}
 
 
 def load(timing, scene="beach"):
-    s = ROAD if scene == "road" else SETS[timing]
+    s = {"road": ROAD, "football": FOOTBALL}.get(scene) or SETS[timing]
     with np.load(s["task"], allow_pickle=False) as t:
         src, plate = t["source"], t["clean_plate"]
     with np.load(s["regions"], allow_pickle=False) as r:
@@ -200,9 +224,12 @@ def cmd_gen(args):
     strengths = [float(x) for x in args.strengths.split(",")]
     for k in keys:
         f = idx[k]
-        prompt_k = K4_HALFFACE if (k == 4 and args.k4_style == "halfface") else prompts[k]
+        prompt_k = K4_HALFFACE if (k == 4 and args.k4_style == "halfface" and args.scene == "beach") else prompts[k]
         top_pad = args.top_pad or (K4_HALFFACE_TOP_PAD if prompt_k is K4_HALFFACE else 0)
-        m = subject_mask(k, r1[f], lion[f], r2[f], args.mix, top_pad)
+        if args.scene == "football":  # rounded box between the husky footprint and the carrier, never hull
+            m = subject_mask(1, r1[f], lion[f], r2[f], FB_MIX[k], top_pad)
+        else:
+            m = subject_mask(k, r1[f], lion[f], r2[f], args.mix, top_pad)
         show = src[f].copy()
         show[m & ~cv2.erode(m.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)] = (0, 255, 0)
         tiles = [label(show, f"source f{f} + mask")]
@@ -237,7 +264,8 @@ def cmd_select(args):
     src, _, _, _, _, idx = load(args.timing, args.scene)
     pick = {int(p.split(":")[0]): p.split(":")[1] for p in args.pick.split(",")}
     out = args.out
-    Image.fromarray(src[idx[0]]).save(out / "k0.png")
+    if 0 not in pick:  # football (animal -> player) picks a generated k0
+        Image.fromarray(src[idx[0]]).save(out / "k0.png")
     Image.fromarray(src[idx[5]]).save(out / "k5.png")
     for k, tag in pick.items():
         shutil.copy(out / "candidates" / f"k{k}_{tag}.png", out / f"k{k}.png")
@@ -258,7 +286,8 @@ def main():
         p = sub.add_parser(name)
         p.add_argument("--timing", type=int, choices=(49, 81), required=True)
         p.add_argument("--out", type=Path, required=True)
-        p.add_argument("--scene", choices=("beach", "road"), default="beach", help="road: 49f only")
+        p.add_argument("--scene", choices=("beach", "road", "football"), default="beach",
+                       help="road / football: 49f only (football = animal -> player, keys 0-4 generated)")
     sub.choices["gen"].add_argument("--seeds", default="0,1,2")
     sub.choices["gen"].add_argument("--keys", default="2,3,1,4")
     sub.choices["gen"].add_argument("--steps", type=int, default=40)
