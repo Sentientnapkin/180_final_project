@@ -88,6 +88,10 @@ def main():
     ap.add_argument("--t0", type=int, default=30)
     ap.add_argument("--t1", type=int, default=46)
     ap.add_argument("--margin", type=int, default=14)
+    ap.add_argument("--direction", choices=("animal_to_player", "player_to_animal"),
+                    help="player_to_animal (H2A, needs reverse=True): mirrored fill = anti-rider collapse of the upper human "
+                         "envelope (t0..t1, ~30 f, clean-plate back-fill) PLUS the upright-player clamp (h0/h1 default "
+                         "to t1-12 / t1+2) so no animal body grows beside the still-human player")
     ap.add_argument("--h0", type=int, help="role-time start of the human-side clamp (fill_human); off if unset")
     ap.add_argument("--h1", type=int, help="role-time frame from which the clamp is tight (margin only)")
     ap.add_argument("--hmargin", type=int, default=16)
@@ -98,6 +102,11 @@ def main():
     if s.get("twoway"):
         sys.exit("fb_plate_fill: only one-way shots are supported")
     rev = bool(s.get("reverse"))
+    if a.direction == "player_to_animal":
+        if not rev:
+            sys.exit("fb_plate_fill: player_to_animal needs a reverse=True shot")
+        if a.h0 is None:
+            a.h0, a.h1 = a.t1 - 12, a.t1 + 2
     d = RENDERS / a.shot
     src, dst = d / "bundles" / a.src, d / "bundles" / a.dst
     if dst.exists():
@@ -124,7 +133,7 @@ def main():
         (dst / "j3_oneway.json").write_text(json.dumps({"weights": w[::-1] if rev else w}))
     from morph_study_bundle import write_npz
     write_npz(dst / "bundle.npz", **bd)
-    rep = {"src": a.src, "reverse": rev, "j3": a.j3, "t0": a.t0, "t1": a.t1, "margin": a.margin, "plate_filled_pct": stats,
+    rep = {"src": a.src, "reverse": rev, "j3": a.j3, "t0": a.t0, "t1": a.t1, "margin": a.margin, "direction": a.direction, "plate_filled_pct": stats,
            "h0": a.h0, "h1": a.h1, "hmargin": a.hmargin, "hramp": a.hramp, "human_clamp_pct": hstats}
     (dst / "plate_fill.json").write_text(json.dumps(rep))
     print(json.dumps({k: v for k, v in rep.items() if k not in ("plate_filled_pct", "human_clamp_pct")}), "filled% f0/f20/f40:",
