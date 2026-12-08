@@ -7,7 +7,11 @@ variant is scored on the same untouched pixels), endpoint DINOv2-base CLS cosine
 of a human")  per frame and averaged over the midpoint latent chunks (frames 21-28), peak adjacent
 LPIPS(alex) jump + frame, a rough generated-foreground centroid offset vs the runner, foreground
 centroid acceleration spikes (+frame), and the % of foreground pixels outside hull(R2) (what an R3-only
-preservation composite would clip). Clips not at 832x480 are resized (INTER_CUBIC) to 832x480 first;
+preservation composite would clip), self-flow stability with a motion floor and the centroid
+acceleration spike ratio. Each clip also gets a ``suite7`` block (the reusable 7-metric suite:
+R3 MSE raw, R3 MSE preserved [from the matching 'P:<label>' clip, if scored], endpoint DINOv2,
+fg-cropped CLIP human/animal curves, peak adjacent LPIPS jump + frame, self-flow instability,
+centroid acceleration spike). Clips not at 832x480 are resized (INTER_CUBIC) to 832x480 first;
 they are flagged. --plot writes the per-frame CLIP margin curves (small multiples by label prefix).
 
 Usage: beach_wave_metrics.py --regions regions.npz --out metrics.json [--abest a.mp4] [--plot p.png]
@@ -44,6 +48,75 @@ def read_clip(path):
     if native != (H, W):
         frames = [cv2.resize(f, (W, H), interpolation=cv2.INTER_CUBIC) for f in frames]
     return np.stack(frames[:N]), native
+
+
+FLOW_SIZE = (416, 240)
+MOTION_FLOOR_PX = 1.0  # flow magnitude floor (at 416x240) so near-static frames don't inflate ratios
+
+
+def self_flow_stability(frames, region, floor=MOTION_FLOOR_PX):
+    """Self-flow stability: Farneback flow F_t (t -> t+1) on the clip itself at 416x240. Per t,
+    instability_t = median_R |F_{t+1} - F_t| / max(median_R |F_t|, floor) over the subject region R
+    (generated foreground of t U t+1 U t+2, dilated 8 px; R2 where no foreground is found). A pop / dissolve / identity swap breaks flow continuity and spikes it; the
+    floor keeps slow frames from dividing by ~0. Also the flow-warp residual (mean |I_t - I_{t+1}(x+F)|
+    in R, 0-255 gray) whose spikes mark content the motion does not explain."""
+    gray = [cv2.cvtColor(cv2.resize(f, FLOW_SIZE, interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY) for f in frames]
+    reg = [cv2.resize(r.astype(np.uint8), FLOW_SIZE, interpolation=cv2.INTER_NEAREST).astype(bool) for r in region]
+    gx, gy = np.meshgrid(np.arange(FLOW_SIZE[0], dtype=np.float32), np.arange(FLOW_SIZE[1], dtype=np.float32))
+    flows, resid = [], []
+    for t in range(len(gray) - 1):
+        fl = cv2.calcOpticalFlowFarneback(gray[t], gray[t + 1], None, 0.5, 4, 21, 3, 7, 1.5, 0)
+        flows.append(fl)
+        warped = cv2.remap(gray[t + 1], gx + fl[..., 0], gy + fl[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        m = reg[t] | reg[t + 1]
+        resid.append(float(np.abs(gray[t].astype(np.float32) - warped.astype(np.float32))[m].mean()))
+    inst = []
+    for t in range(len(flows) - 1):
+        m = reg[t] | reg[t + 1] | reg[t + 2]
+        change = np.linalg.norm(flows[t + 1] - flows[t], axis=-1)[m]
+        motion = np.linalg.norm(flows[t], axis=-1)[m]
+        inst.append(float(np.median(change) / max(float(np.median(motion)), floor)))
+    inst, resid = np.array(inst), np.array(resid)
+    ki, kr = int(np.argmax(inst)), int(np.argmax(resid))
+    return {
+        "self_flow_instability_peak": round(float(inst[ki]), 4),
+        "self_flow_instability_frame": ki + 2,  # F_t -> F_{t+1} break = arrival frame t+2 (LPIPS convention)
+        "self_flow_instability_mean": round(float(inst.mean()), 4),
+        "self_flow_instability_curve": [round(float(v), 4) for v in inst],
+        "flow_warp_residual_peak": round(float(resid[kr]), 3),
+        "flow_warp_residual_frame": kr + 1,
+        "flow_warp_residual_mean": round(float(resid.mean()), 3),
+        "motion_floor_px": floor,
+    }
+
+
+def centroid_accel_spike(cxy):
+    """Generated-foreground centroid acceleration |c_{t+1} - 2 c_t + c_{t-1}| (px); spike ratio =
+    peak / max(median, 1 px) so a smooth tracking run scores ~1-3 and a body jump scores high."""
+    acc = np.linalg.norm(cxy[2:] - 2 * cxy[1:-1] + cxy[:-2], axis=1)
+    ok = np.where(np.isfinite(acc), acc, -1)
+    k = int(np.argmax(ok))
+    med = float(np.nanmedian(acc)) if np.isfinite(acc).any() else float("nan")
+    return {"centroid_accel_peak_px": round(float(ok[k]), 1), "centroid_accel_peak_frame": k + 1,
+            "centroid_accel_median_px": round(med, 2),
+            "centroid_accel_spike_ratio": round(float(ok[k]) / max(med, 1.0), 2) if np.isfinite(med) else None}
+
+
+SUITE7 = ("r3_background_mse", "r3_background_mse_preserved", "endpoint_dino_cos_min", "clip_margin_mid_21_28",
+          "peak_lpips_jump", "peak_lpips_frame", "self_flow_instability_peak", "self_flow_instability_frame",
+          "centroid_accel_spike_ratio", "centroid_accel_peak_frame")
+
+
+def add_suite7(results):
+    """Attach the 7-metric suite per raw clip; the preserved R3 MSE comes from 'P:<label>' if present."""
+    for label, r in results.items():
+        if "error" in r:
+            continue
+        pres = results.get(f"P:{label}", {}) if not label.startswith("P:") else r
+        r["r3_background_mse_preserved"] = pres.get("r3_background_mse")
+        r["suite7"] = {k: r.get(k) for k in SUITE7}
+        r["suite7"]["clip_human_curve"] = r.get("clip_human_curve")
+        r["suite7"]["clip_animal_curve"] = r.get("clip_animal_curve")
 
 
 def dilate_px(mask, radius):
@@ -183,17 +256,19 @@ def main():
         tf = clip_txt([f"a photo of a {animal}", "a photo of a human"])
         sims = torch.cat([clip_img(crops[i:i + 16]) for i in range(0, N, 16)]) @ tf.T
         margin = (sims[:, 0] - sims[:, 1]).cpu().numpy()
+        sim_animal, sim_human = sims[:, 0].cpu().numpy(), sims[:, 1].cpu().numpy()
         small = np.stack([cv2.resize(f, (256, 148), interpolation=cv2.INTER_AREA) for f in frames])
         px = torch.from_numpy(small).permute(0, 3, 1, 2).to(dev, torch.float32) / 127.5 - 1
         with torch.inference_mode():
             jumps = lp(px[:-1], px[1:]).flatten().cpu().numpy()
         k = int(np.argmax(jumps))
         # Rough generated-foreground centroid: pixels inside R2 that differ strongly from the plate.
-        dx, cxy, outside = [], [], []
+        dx, cxy, outside, fgm = [], [], [], []
         for f in range(N):
             d0 = np.abs(frames[f].astype(np.int16) - plate[f].astype(np.int16)).max(-1) > 45
             d0 = cv2.morphologyEx(d0.astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8)).astype(bool)
             d = d0 & r2[f]
+            fgm.append(dilate_px(d, 8) if d.sum() > 500 else r2[f])
             # Foreground spill that an R3-only composite would overwrite: changed pixels outside hull(R2)
             # but within 48 px of it (far-field differences are sea/sky codec noise, not the subject).
             ring = dilate_px(r2_hull[f], 48) & ~r2_hull[f]
@@ -205,9 +280,8 @@ def main():
             else:
                 cxy.append((np.nan, np.nan))
         cxy = np.array(cxy)
-        acc = np.linalg.norm(cxy[2:] - 2 * cxy[1:-1] + cxy[:-2], axis=1)
-        acc_ok = np.where(np.isfinite(acc), acc, -1)
-        ka = int(np.argmax(acc_ok))
+        accel = centroid_accel_spike(cxy)
+        flow = self_flow_stability(frames, np.stack(fgm))
         results[label] = {
             "mp4": path,
             "animal": animal,
@@ -218,20 +292,23 @@ def main():
             "endpoint_dino_cos_mean": round(float(end_cos.mean()), 4),
             "clip_margin_mid_21_28": round(float(margin[MID].mean()), 4),
             "clip_margin_curve": [round(float(m), 4) for m in margin],
+            "clip_animal_curve": [round(float(m), 4) for m in sim_animal],
+            "clip_human_curve": [round(float(m), 4) for m in sim_human],
             "peak_lpips_jump": round(float(jumps[k]), 4),
             "peak_lpips_frame": k + 1,
             "mean_lpips_jump": round(float(jumps.mean()), 4),
+            "lpips_jump_curve": [round(float(j), 4) for j in jumps],  # index i = jump (i -> i+1)
             "fg_centroid_dx_vs_runner_px_median": round(float(np.median(dx)), 1) if dx else None,
             "r3_background_lpips": round(r3_lpips, 4),
             "endpoint_targets": [start_ref, end_ref],
             "endpoint_dino_cos_start_0_4": round(float(end_cos[:5].mean()), 4),
             "endpoint_dino_cos_end_45_48": round(float(end_cos[5:].mean()), 4),
-            "centroid_accel_peak_px": round(float(acc_ok[ka]), 1),
-            "centroid_accel_peak_frame": ka + 1,
-            "centroid_accel_median_px": round(float(np.nanmedian(acc)), 2),
+            **accel,
+            **flow,
             "fg_spill_outside_r2hull_pct_max": round(float(max(outside)), 2),
             "fg_spill_outside_r2hull_frame": int(np.argmax(outside)),
         }
+    add_suite7(results)
     if args.plot:
         plot_curves(results, args.plot)
     meta = {
@@ -240,11 +317,12 @@ def main():
         "endpoint_frames": ENDPOINT,
         "clip_crop": "per-frame bbox of R2",
         "midpoint_frames": MID,
+        "suite7": list(SUITE7) + ["clip_human_curve", "clip_animal_curve"],
+        "self_flow": "Farneback 416x240; instability = median_R|F_t+1 - F_t| / max(median_R|F_t|, floor px)",
     }
     Path(args.out).write_text(json.dumps({"meta": meta, "clips": results}, indent=2))
     for k, v in results.items():
-        print(k, {kk: v.get(kk) for kk in ("r3_background_mse", "endpoint_dino_cos_min", "clip_margin_mid_21_28",
-                                          "peak_lpips_jump", "peak_lpips_frame", "fg_centroid_dx_vs_runner_px_median")})
+        print(k, {kk: v.get(kk) for kk in SUITE7})
 
 
 if __name__ == "__main__":
