@@ -266,3 +266,4 @@ SHOTS["psu_hl1_81w"]["key_frames"] = "0,16,36,48,60,76-80"
 SHOTS["cal_hl1_81w"].update(reverse=True, idx=(0, 12, 36, 52, 64, 80), key_frames="0,12,36,52,64,76-80",
                             pipe_timing="28,66", pipe_pf=(28, 62), pipe_j3="late")
 
+import fb_shots_lsu  # noqa: E402,F401  (LSU two-subject sub-shots lsu2_A / lsu2_B)
