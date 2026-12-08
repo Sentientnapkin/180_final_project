@@ -6,3 +6,14 @@ outputs/
 checkpoints/
 third_party/
 data-gym-cache/
+# local caches / tooling (never commit)
+.claude/
+torchinductor_*/
+.cache/
+*.log
+*.npz
+*.npy
+*.pt
+*.safetensors
+# experiment outputs live outside the repo (morph_runs/); only curated write-ups go in deliverables/
+morph_runs/

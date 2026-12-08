@@ -1,134 +1,57 @@
-# 2-4-2 Human → Animal → Human Running Morph
+# Person → Animal Video Morph (CS 180 final project)
 
-## Stage 1 — Foreground separation & clean-plate recovery
+Turn a person in a real video into an animal (and back) with a temporally controlled, single-body transformation, while
+keeping the rest of the footage untouched. We then study how to make it **faster by reusing earlier work** instead of
+generating from scratch, and how to **evaluate** morphs with metrics that don't share our method's blind spots.
 
-Gives you the runner masks `M_t` (plus optional part masks) and the empty background `B_t` behind the runner.
+**Results for slides:** see [`deliverables/README.md`](deliverables/README.md) (speed findings, evaluation, progress report).
 
-```
-morph/stage1/
-  video_io.py       read/write videos and frame folders (RGB uint8 [T,H,W,3])
-  masks.py          dilate / clean / feather / overlay / save / load / IoU / RGBA cut-out
-  segmentation.py   SAM 2 video segmenter (multi-object parts) + background-difference fallback
-  stabilization.py  background-only homographies (SIFT + RANSAC), static-camera test, canvas
-  clean_plate.py    masked temporal median, empty-clip plate, stabilized panorama plate,
-                    per-frame exposure matching
-  propainter.py     ProPainter video-inpainting wrapper (moving camera with parallax)
-scripts/stage1_foreground.py   CLI driver
-tests/test_stage1.py           synthetic tests (python tests/test_stage1.py)
-```
+## Repository layout
 
-### Which plate method gets used (`--plate auto`)
+| Path | What it is |
+|---|---|
+| `morph/stage1..5`, `scripts/stage*_*.py` | Classical pipeline (segmentation + clean plate, tracking, warping, compositing). Docs: [`docs/CLASSICAL_STAGES_AND_STUDY.md`](docs/CLASSICAL_STAGES_AND_STUDY.md) |
+| `scripts/*.py` (top level) | Diffusion morph pipeline on Wan2.1-VACE 14B: task/region builders, Qwen-Image-Edit keyframes (`build_keyframes_qwen.py`), envelope masks (`morph_envelope.py`), latent anchoring (`latent_anchoring.py`), anchored renders (`run_vace_anchored.py`, `run_chained_morph.py`), background preservation, the True Morph Gate (`true_morph_gate.py`) and the pairwise VLM ranker (`pairwise_vlm_rank.py`) |
+| `scripts/football/` | Football highlight reel: real game plays where the ball carrier morphs into the team's mascot. One-command pipeline `fb_pipeline.py`; anti-rider plate fill `fb_plate_fill.py`; 720p compositing `fb_720.py`; two-subject layering `fb_layer.py` |
+| `scripts/speed/` | Speed research: persistent engine, reuse matrix (step caching, CFG truncation, distillation LoRA, parallel segments, compile, frame reuse) and benchmarks |
+| `scripts/eval_bench/` | Method-independent evaluation: fixed R1/R2/R3 regions, calibrated CLIP trajectory, timing/schedule error, single-body heuristic, 4-bucket swap VLM, conjunctive pass schema, Exp 1 stress test, blinded human rater app |
+| `tests/` | Unit tests (`python tests/test_<name>.py`; no pytest required) |
+| `deliverables/` | Curated write-ups and figures (no videos) |
+| `docs/` | Older stage docs and the morph-study handoff |
+| `skills/` | Agent skill notes |
 
-| Footage | Method | Notes |
-|---|---|---|
-| Tripod + empty-field clip (`--empty-clip`) | `empty` | Best option. Add `--align-empty` if the tripod got bumped. |
-| Tripod, no empty clip | `median` | Masked median: each pixel's median is taken only over frames where the runner isn't covering it, so it still works where the runner stays put for a while. Pixels that are *never* uncovered get inpainted and flagged in `plate_holes/`. |
-| Pan/tilt, roughly flat scene | `stabilized` | Lines frames up with homographies, takes the masked median on a shared panorama, then warps it back into each frame. |
-| Hand-held with parallax | `propainter` (explicit) | Needs `third_party/ProPainter`. |
+Experiment outputs (videos, bundles, tensors; ~36 GB) live outside the repo in `morph_runs/` on the cluster.
 
-Add `--match-exposure` if the lighting drifts (clouds, auto-exposure).
+## Main findings (details in `deliverables/`)
 
-### Setup
+- **Quality:**
+  - The return "snap" was a latent-anchoring off-by-one.
+  - "Riders" (a second body on the animal) came from leaving a blank human-shaped region during the animal phase; filling it with the clean plate removed them (8/12 → 0/12 seeds).
+  - Crumpling was fixed with an intermediate rearing or crouching keyframe and a slower envelope.
+  - Player → animal transitions were the most reliable.
+- **Speed:**
+  - Up to 12.3× faster renders (4-step lightx2v LoRA + parallel segments + `torch.compile`); 5.4× with near-identical output (MagCache + early-only CFG + parallel + compile).
+  - Reusing work across *denoising steps* works; reusing it across *frames* fails, because Wan packs 4 frames per latent.
+  - On a football shot, diffusion is 17× faster, but cold start end-to-end is only 1.9× faster (upstream SAM 2, plate and keyframe stages dominate).
+  - Fast previews don't predict which seeds are best at full quality (Spearman ρ ≈ 0.06), but they often make better finals than the 40-step renders.
+- **Evaluation:**
+  - Only the single-body heuristic catches riders and cross-dissolves.
+  - CLIP rates riders as full animals and misses head-only morphs.
+  - The VLM judge is position-biased and should not be a gate.
+  - In existing outputs, 0/18 baseline clips pass vs. 2/4 for our final beach pipeline (small sample).
 
+## Runtime
+
+GPU jobs use the pinned runtime: `source scripts/env_gpu.sh <gpu_id>` then `$RT <script>` (sets per-GPU caches, offline HF cache).
+Requirements: `requirements.txt` (classical), `requirements-study.txt` (diffusion study).
+
+Examples:
 ```bash
-pip install numpy opencv-python torch
-pip install "git+https://github.com/facebookresearch/sam2.git" huggingface_hub   # for --seg sam2
-git clone https://github.com/sczhou/ProPainter third_party/ProPainter             # optional
-pip install -r third_party/ProPainter/requirements.txt
+source scripts/env_gpu.sh 0
+$RT scripts/football/fb_pipeline.py --shot cal_hl1_81w --gpu 0 --seeds 12      # one football shot end to end
+$RT scripts/speed/run_matrix.py --help                                          # speed reuse matrix
+$RT scripts/eval_bench/score.py --help                                          # score a clip with the eval bench
+python3 scripts/eval_bench/serve_rater.py serve --port 8765                     # blinded human rating app
 ```
 
-### Run
-
-```bash
-# click prompts on frame 0 (L-click = +, R-click = −, b = box, 1-9 = switch part, enter = done)
-python scripts/stage1_foreground.py --video data/run.mp4 --out outputs/stage1 \
-    --seg sam2 --pick-prompts --objects head,torso,arm_near,arm_far,leg_near,leg_far
-
-# re-run later with the same clicks
-python scripts/stage1_foreground.py --video data/run.mp4 --out outputs/stage1 \
-    --seg sam2 --prompts outputs/stage1/prompts.json
-
-# no deep model needed: empty-field clip + background differencing
-python scripts/stage1_foreground.py --video data/run.mp4 --empty-clip data/empty.mp4 \
-    --out outputs/stage1 --seg bgdiff
-```
-
-Outputs: `masks/runner/`, `masks/<part>/`, `plate/` (`B_t`), `plate_holes/`, `foreground/` (RGBA),
-`plate.png` / `panorama.png`, `preview_*.mp4`, `prompts.json`, `meta.json`
-(`meta.json` includes `background_residual_mae`, the mean error between `B_t` and `I_t` on visible background).
-
-Prompt coordinates refer to the resized frames (`--max-side`, default 960), so keep `--max-side` the same between runs.
-Part masks are made mutually exclusive (each pixel goes to the part with the highest SAM 2 logit), which the depth-layered warping in Stage 3 relies on.
-
-## Morph repair study CLI contracts
-
-Run each CLI with `--help` for its flags. Normal invocations emit a single
-compact JSON object. Failures return an error code and a nonzero exit status.
-See the [response schema](scripts/morph_study_responses.schema.json) for
-the three success payloads. A format failure sets `fmt` to 0 and leaves the
-unavailable score, jump frame, and grid null.
-
-| Entry point | Operation | Success schema |
-| --- | --- | --- |
-| `scripts/edit_mask.py` | Build a mask bundle from the clean source and task anchors | `edit_mask` |
-| `scripts/run_vace.py` | Render with Wan2.1-VACE-14B | `render` |
-| `scripts/run_flf2v.py` | Stitch two Wan2.1-FLF2V-14B passes | `render` |
-| `scripts/eval_clip.py` | Check gates, calculate the ranker, and export a transition grid | `eval_clip` |
-
-Study clips use 49 frames at 16 fps and 832×480. Frame ranges are zero-based
-and inclusive. The default preserved windows are 0–5, 22–26, and 43–48.
-Mask values are 0 for preserve and 255 for generate. Fill generate pixels in
-the conditioning source with neutral gray (127.5 in float or 128 in uint8).
-Validate these invariants when building and consuming bundles. Each edit
-starts with the clean source clip and task anchors.
-
-Scored renders use BF16, 20 steps, CFG 5.0–6.0, TeaCache, and FP32 VAE decode.
-The render CLI defaults to CFG 5.5. Use 4 steps and CFG 1.0 with CausVid for
-the smoke test. Route model logs to `<out_mp4>.log`. The transition
-windows are 6–21 and 27–42. The evaluator exports a 768×512 JPEG with three
-columns and two rows.
-
-### Preparing and running the study
-
-The model-backed workflow uses `requirements-study.txt` and CUDA builds of
-PyTorch and torchvision that match the host.
-
-Use `scripts/prepare_morph_task.py` to build
-`data/study/<task>/task.npz` from the original clip, aligned Stage 1 part
-masks and clean plates, and the corresponding animal anchor sequence and masks.
-All inputs must share frame indices. Pass `--geodesic` to resample the
-aligned Stage 5 result for the local baseline. Pass `--geodesic_alpha` to use
-aligned Stage 4 onset fields in mask edits. The task archive stores RGB source, anchor,
-and clean-plate frames, boolean part and visible-background masks, the animal
-label, and the prompt. Keep a separate task ID for each holdout.
-
-Build a default conditioning bundle with `edit_mask.py`. Bundles are lossless
-NumPy archives with `video`, `mask`, and `metadata` entries.
-`make_morph_keyframe_bundle.py` converts a default bundle to the VACE
-keyframe-only baseline by masking the entire transition windows. Use the default
-bundle for FLF2V, which conditions on frames 0, 24, and 48. Render and evaluate
-with their documented CLIs. The evaluator's initial thresholds and ranker
-weights are in `scripts/morph_study_eval.py`. Freeze them after dev calibration
-and before opening the holdouts.
-
-`dispatch_morph_renders.py` takes a JSON array of jobs with `mode` (`vace` or
-`flf2v`), `bundle`, `out_mp4`, `seed`, and optional `smoke`. Each GPU
-runs one worker. Successful renders have a receipt beside the MP4 so the
-same manifest can resume incomplete jobs.
-
-Freeze the repair skill using only runner→lion diagnostics before running
-`run_morph_agent.py`. Its `--policy` executable reads one JSON request
-from stdin and returns a patch or keep decision with model token usage. Images
-are passed as JPEG data URLs so paths cannot reveal the arm.
-The same executable and settings serve both study arms. Run
-`run_morph_tournament.py` after the trajectories finish with an executable
-judge and a JSON manifest containing `task`, `split`, `with_skill`,
-`no_skill`, and `baseline` grid paths for each task.
-
-The included executable `scripts/morph_policy_openai.py` uses the model
-snapshot set in `MORPH_POLICY_MODEL` and reads `OPENAI_API_KEY` from the
-environment. Set the same model for all paired decisions and freeze the judge
-model before the tournament. API usage is recorded with each decision.
-
-`summarize_morph_study.py` combines evaluator receipts, paired trajectories,
-and tournament results into separate development and held-out tables.
+No paid APIs are required. (One early experiment used the Gemini API; see `deliverables/reports/GEMINI_USAGE.md`.)
