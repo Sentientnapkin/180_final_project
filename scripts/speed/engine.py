@@ -285,6 +285,32 @@ class BlockCache:
 # Engine
 # ----------------------------------------------------------------------------------------------------------
 
+SPEED_PYLIBS = Path("/data/backups/rganapa/Sebastian/.cache/speed_pylibs")
+
+
+def install_sage1():
+    """Route maskless, non-causal BF16/FP16 SDPA calls (head dim 64/96/128) through sageattention 1.x
+    ``sageattn`` (INT8 QK, FP16 PV, triton). Everything else falls through to the original SDPA."""
+    import torch
+    if str(SPEED_PYLIBS) not in sys.path:
+        sys.path.append(str(SPEED_PYLIBS))
+    from sageattention import sageattn
+    F = torch.nn.functional
+    if getattr(F.scaled_dot_product_attention, "_sage1", False):
+        return
+    orig = F.scaled_dot_product_attention
+
+    def sdpa(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False):
+        if (attn_mask is None and dropout_p == 0.0 and not enable_gqa and query.dtype in (torch.bfloat16, torch.float16)
+                and query.dim() == 4 and query.shape[-1] in (64, 96, 128) and query.shape[1] == key.shape[1]):
+            return sageattn(query, key, value, tensor_layout="HND", is_causal=is_causal, sm_scale=scale)
+        return orig(query, key, value, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale,
+                    enable_gqa=enable_gqa)
+
+    sdpa._sage1 = True
+    F.scaled_dot_product_attention = sdpa
+
+
 class Engine:
     def __init__(self, cache_dir, model=VACE_MODEL, revision=VACE_REVISION, compile=False, attention=None):
         import torch
@@ -306,7 +332,13 @@ class Engine:
         self.pipe = pipe
         self.device = pipe._execution_device
         self.accel = {"compile": False, "attention": "native"}
-        if attention:
+        if attention == "sage1":  # SageAttention 1.x (triton, pip wheel); diffusers' SAGE backend needs >= 2.1.1
+            try:
+                install_sage1()
+                self.accel["attention"] = "sage1"
+            except Exception as e:
+                self.accel["attention_error"] = f"{type(e).__name__}: {e}"[:200]
+        elif attention:
             try:
                 pipe.transformer.set_attention_backend(attention)
                 self.accel["attention"] = attention
@@ -498,6 +530,14 @@ class ChainArgs:
     endpoint_locks: list | None = None  # (HEAD, TAIL): hold whole source frames <= HEAD and >= TAIL
 
 
+def reduced_length(span, stride):
+    """Wan-valid 4n+1 length (>= 5) nearest span / stride frames (ties -> longer): 14 -> 9, 9/8/10/12 -> 5."""
+    target = (span - 1) / stride + 1
+    lo = max(5, 4 * int(math.floor((target - 1) / 4)) + 1)
+    hi = lo + 4
+    return lo if abs(lo - target) < abs(hi - target) else hi
+
+
 def resize_frames(frames, width, height, nearest=False):
     import cv2
     interp = cv2.INTER_NEAREST if nearest else cv2.INTER_AREA
@@ -515,10 +555,16 @@ class ChainRenderer:
         self.positions, self.timeline, self.segments = cm.plan_segments(
             len(self.source), args.anchor_indices, args.total_frames, args.segment_frames)
 
-    def specs(self):
+    def specs(self, stride=1):
+        """Per-segment render specs. ``stride`` > 1 (exp 2, real): each segment is generated at reduced frame
+        rate, ``reduced_length(span, stride)`` frames over the same source span (anchors unchanged); the
+        caller fills it back to the span (``interp.retime``) before ``place``."""
         a, out = self.a, []
         s, p, r3, cor = self.source, self.plate, self.r3, self.corridor
         for i, (first, last, length, src) in enumerate(self.segments):
+            if stride > 1:
+                length = reduced_length(last - first + 1, stride)
+                src = np.rint(np.linspace(src[0], src[-1], length)).astype(int)
             start, end = [cm.compose_anchor(self.keys[j], s[q], p[q], r3[q], cor[q], a.feather, a.anchor_composite)
                           for j, q in ((i, src[0]), (i + 1, src[-1]))]
             locked = None
@@ -557,53 +603,76 @@ class ChainRenderer:
             clip[spec["locked"]] = self.source[spec["src"][spec["locked"]]]
         return cm.resample(clip, spec["last"] - spec["first"] + 1)
 
-    def seams(self, frames, opts=None):
-        """run_chained_morph.harmonize, via Engine.denoise (init latent + truncated schedule)."""
+    def seam_one(self, frames, i, opts=None):
+        """Harmonize join i (run_chained_morph.harmonize, via Engine.denoise with an init latent + truncated
+        schedule) on ``frames``. -> (start, blended window [2R+1,H,W,3], report, stats) or None."""
         import cv2
         import torch
         a, e = self.a, self.e
         opts = replace(opts or self.base_opts(), steps=a.seam_steps, start_sigma=a.seam_sigma)
         tl = self.timeline
-        source, r3, corridor = self.source[tl], self.r3[tl], self.corridor[tl]
-        temporal = cm.seam_weights()
-        report, stats = [], []
+        boundary = self.positions[1:-1][i]
         R = cm.SEAM_RADIUS
-        for i, boundary in enumerate(self.positions[1:-1]):
-            section = slice(boundary - R, boundary + R + 1)
-            if section.start < 0 or section.stop > len(frames):
+        section = slice(boundary - R, boundary + R + 1)
+        if section.start < 0 or section.stop > len(frames):
+            return None
+        source, r3, corridor = self.source[tl[section]], self.r3[tl[section]], self.corridor[tl[section]]
+        sample = frames[section].copy()
+        mask = corridor & ~r3
+        if not mask.any():
+            return None
+        guide = sample.copy()
+        guide[r3] = source[r3]
+        guide[mask] = GRAY_UINT8
+        z0 = e.encode(sample)
+        generator = torch.Generator().manual_seed(a.seed + 1000 + i)
+        edited, _, st = e.render(a.prompt + SEAM_SUFFIX, a.negative_prompt, guide,
+                                 mask.astype(np.uint8) * GENERATE_MASK, a.conditioning_scale, HEIGHT, WIDTH,
+                                 a.seed + 1000 + i, opts, init_latent=z0, generator=generator)
+        temporal = cm.seam_weights()
+        out = sample.copy()
+        for t in range(len(sample)):
+            w = cv2.GaussianBlur(mask[t].astype(np.float32), (0, 0), 4) * mask[t] * temporal[t]
+            out[t] = np.rint(sample[t] * (1 - w[..., None]) + edited[t] * w[..., None]).astype(np.uint8)
+        report = {"join": int(boundary), "window": [section.start, section.stop - 1],
+                  "sigma": round(st["schedule"]["start_sigma"], 4), "schedule": st["schedule"]["total"],
+                  "masked_px": int(mask.sum())}
+        st["seam"] = i
+        return section.start, out, report, st
+
+    def seams(self, frames, opts=None):
+        """All joins in order, each on the frames already harmonized at the previous joins."""
+        report, stats = [], []
+        for i in range(len(self.positions) - 2):
+            r = self.seam_one(frames, i, opts)
+            if r is None:
                 continue
-            sample = frames[section].copy()
-            mask = corridor[section] & ~r3[section]
-            if not mask.any():
-                continue
-            guide = sample.copy()
-            guide[r3[section]] = source[section][r3[section]]
-            guide[mask] = GRAY_UINT8
-            z0 = e.encode(sample)
-            generator = torch.Generator().manual_seed(a.seed + 1000 + i)
-            edited, _, st = e.render(a.prompt + SEAM_SUFFIX, a.negative_prompt, guide,
-                                     mask.astype(np.uint8) * GENERATE_MASK, a.conditioning_scale, HEIGHT, WIDTH,
-                                     a.seed + 1000 + i, opts, init_latent=z0, generator=generator)
-            for t in range(len(sample)):
-                w = cv2.GaussianBlur(mask[t].astype(np.float32), (0, 0), 4) * mask[t] * temporal[t]
-                frames[section.start + t] = np.rint(sample[t] * (1 - w[..., None]) + edited[t] * w[..., None]).astype(np.uint8)
-            report.append({"join": int(boundary), "window": [section.start, section.stop - 1],
-                           "sigma": round(st["schedule"]["start_sigma"], 4), "schedule": st["schedule"]["total"],
-                           "masked_px": int(mask.sum())})
-            st["seam"] = i
+            start, window, rep, st = r
+            frames[start:start + len(window)] = window
+            report.append(rep)
             stats.append(st)
         return frames, report, stats
 
-    def finish(self, parts, seam_opts=None):
-        """Join placed segments, harmonize seams, restore R3. -> (raw, preserved, seam report, seam stats)."""
+    def join_parts(self, parts):
         frames = cm.join(parts)
         if len(frames) != len(self.timeline):
             raise RuntimeError("stitched length does not match the timeline")
         if self.a.endpoint_locks:
             held = (self.timeline <= self.a.endpoint_locks[0]) | (self.timeline >= self.a.endpoint_locks[1])
             frames[held] = self.source[self.timeline[held]]
+        return frames
+
+    def finish(self, parts, seam_opts=None, seam_results=None):
+        """Join placed segments, harmonize seams, restore R3. -> (raw, preserved, seam report, seam stats).
+        ``seam_results``: seam_one outputs computed elsewhere (parallel seams) instead of harmonizing here."""
+        frames = self.join_parts(parts)
         report, stats = [], []
-        if self.a.seam_harmonize:
+        if seam_results is not None:  # harmonized in parallel (each join on the unharmonized frames)
+            for start, window, rep, st in seam_results:
+                frames[start:start + len(window)] = window
+                report.append(rep)
+                stats.append(st)
+        elif self.a.seam_harmonize:
             frames, report, stats = self.seams(frames, seam_opts)
         tl = self.timeline
         preserved = cm.restore_background(frames, self.source[tl], self.r3[tl], self.a.feather)

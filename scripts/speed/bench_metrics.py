@@ -17,7 +17,12 @@ Per variant clip (vs the baseline mp4):
                            max(d_{j-1->j}, d_{j->j+1}) / median of the nearby diffs (+-12, join excluded),
                            d = mean abs diff of 160x90 blurred gray frames (genmorph join_quality logic).
   global_pop_ratio         max frame diff / median frame diff over the clip (genmorph segment_quality).
-  wall_s, model_calls, peak_vram_gb  read from the variant's JSON log; speedup = baseline wall / variant wall.
+  wall_s, speedup, model_calls, full_calls, skipped_calls, full_res_equiv_calls, peak_vram_gb
+                           from the variant's JSON log (scripts/speed/engine + run_matrix schema: wall_s =
+                           wall.json wall_parallel_sec for multi-GPU variants, else render_sec; top-level
+                           model_calls / full_calls / skipped_calls / full_res_equiv_calls; peak_vram_gb =
+                           peak_alloc_gb); speedup = baseline wall / variant wall. Other logs: first of the
+                           generic WALL/CALL/VRAM keys. Exp-2 'est' rows carry wall_s from their RESULTS.
 
 Usage
   bench_metrics.py --baseline base.mp4 VARIANT_DIR_OR_MP4 [label=path ...] [--out-dir DIR]
@@ -44,12 +49,14 @@ from true_morph_gate import animal_margin, default_animal_window  # noqa: E402
 SPEED_ROOT = Path("/data/backups/rganapa/Sebastian/morph_runs/speed")
 CLIP_ID, CLIP_REV = "openai/clip-vit-base-patch32", "3d74acf9a28c67741b2f4f2ea7635f0aaf6f0268"
 POP_SIZE, POP_RADIUS = (160, 90), 12
-WALL_KEYS = ("wall_s", "wall_time_s", "wall_time", "total_wall_s", "total_s", "elapsed_s", "sec", "seconds")
+WALL_KEYS = ("wall_parallel_sec", "render_sec", "wall_s", "wall_time_s", "wall_time", "total_wall_s", "total_s", "elapsed_s", "sec", "seconds")
 CALL_KEYS = ("model_calls", "transformer_calls", "n_model_calls", "nfe", "calls")
-VRAM_KEYS = ("peak_vram_gb", "vram_peak_gb", "max_vram_gb", "peak_mem_gb", "vram_gb")
+VRAM_KEYS = ("peak_alloc_gb", "peak_vram_gb", "vram_peak_gb", "max_vram_gb", "peak_mem_gb", "vram_gb")
 COLUMNS = ("variant", "frames", "lpips_mean", "lpips_max", "clip_gate_margin", "flicker_warp_err",
            "frame_diff_mean", "seam_pop_max", "seam_pop_mean", "global_pop_ratio", "wall_s", "speedup",
-           "model_calls", "peak_vram_gb", "mp4")
+           "gpus", "model_calls", "full_calls", "skipped_calls", "full_res_equiv_calls", "peak_vram_gb", "mp4")
+LOG_FIELDS = ("wall_s", "gpus", "model_calls", "full_calls", "skipped_calls", "full_res_equiv_calls", "peak_vram_gb",
+              "log")
 
 
 # ------------------------------------------------------------------------------------------- pure helpers
@@ -110,6 +117,15 @@ def global_pop_ratio(diffs):
     return float(diffs.max() / max(float(np.median(diffs)), 1e-6))
 
 
+def top_value(obj, keys):
+    """First of ``keys`` present (numeric) at the top level of a JSON object."""
+    for k in keys:
+        v = obj.get(k) if isinstance(obj, dict) else None
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return float(v)
+    return None
+
+
 def find_value(obj, keys):
     """First value for any of ``keys`` (priority order) anywhere in a nested JSON object."""
     found = {}
@@ -130,24 +146,45 @@ def find_value(obj, keys):
     return None
 
 
+def parse_log(data, wall_override=None):
+    """Engine / run_matrix log dict -> LOG_FIELDS (top-level keys first; nested search only as a fallback,
+    so per-segment / per-seam sub-stats never stand in for the totals)."""
+    out = {}
+    out["wall_s"] = wall_override if wall_override is not None else (
+        top_value(data, WALL_KEYS) if top_value(data, WALL_KEYS) is not None else find_value(data, WALL_KEYS))
+    for f, keys in (("model_calls", CALL_KEYS), ("full_calls", ("full_calls",)), ("skipped_calls", ("skipped_calls",)),
+                    ("full_res_equiv_calls", ("full_res_equiv_calls",)), ("peak_vram_gb", VRAM_KEYS)):
+        v = top_value(data, keys)
+        out[f] = v if v is not None or f != "model_calls" else find_value(data, keys)
+    gpus = set(data.get("parallel_segment_gpus") or []) | set(data.get("parallel_seam_gpus") or [])
+    if data.get("gpu") is not None:
+        gpus.add(data["gpu"])
+    out["gpus"] = len(gpus) if gpus else None
+    return out
+
+
 def read_log(mp4, explicit=None):
-    """Variant JSON log -> {wall_s, model_calls, peak_vram_gb, log}. Looks for <stem>.json, then the only /
-    first *.json (result.json preferred) next to the mp4."""
+    """Variant JSON log -> LOG_FIELDS + log path. Looks for <stem>.json, log.json, result.json, then the only
+    *.json next to the mp4. A sibling wall.json (multi-GPU phase wall) overrides the log's render_sec."""
     mp4 = Path(mp4)
     if explicit:
         cands = [Path(explicit)]
-    else:  # never read a bench/aggregate output (results.json) as a render log
-        others = [j for j in sorted(mp4.parent.glob("*.json")) if j.name != "results.json"]
-        cands = [mp4.with_suffix(".json"), mp4.parent / "result.json"] + (others if len(others) == 1 else [])
+    else:  # never read a bench/aggregate output (results.json) or wall.json as a render log
+        others = [j for j in sorted(mp4.parent.glob("*.json")) if j.name not in ("results.json", "wall.json")]
+        cands = [mp4.with_suffix(".json"), mp4.parent / "log.json", mp4.parent / "result.json"] + (
+            others if len(others) == 1 else [])
+    wall = None
+    wf = mp4.parent / "wall.json"
+    if wf.is_file():
+        wall = top_value(json.loads(wf.read_text()), ("wall_parallel_sec",))
     for c in cands:
         if c.is_file():
             try:
                 data = json.loads(c.read_text())
             except ValueError:
                 continue
-            return {"wall_s": find_value(data, WALL_KEYS), "model_calls": find_value(data, CALL_KEYS),
-                    "peak_vram_gb": find_value(data, VRAM_KEYS), "log": str(c)}
-    return {"wall_s": None, "model_calls": None, "peak_vram_gb": None, "log": None}
+            return dict(parse_log(data, wall), log=str(c))
+    return dict.fromkeys(LOG_FIELDS)
 
 
 def expand_variants(specs):
@@ -393,6 +430,49 @@ def write_report(rows, csv_path, md_path, title, notes=(), columns=COLUMNS):
     return md_path
 
 
+def write_scatter(rows, png, title="Speedup vs LPIPS (vs per-frame baseline)"):
+    """Speedup (x) vs mean LPIPS (y, lower = closer to baseline), one dot per variant, direct-labeled;
+    single-GPU vs multi-GPU variants in two hues (legend)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    pts = [r for r in rows if r.get("speedup") and r.get("lpips_mean") is not None and r["variant"] != "baseline"]
+    fig, ax = plt.subplots(figsize=(9, 5.5), dpi=150)
+    ink, ink2, grid = "#1f1f1f", "#6b6b6b", "#e6e6e6"
+    groups = (("1 GPU", "#257de0", lambda r: (r.get("gpus") or 1) <= 1),
+              ("multi-GPU", "#f47230", lambda r: (r.get("gpus") or 1) > 1))
+    for name, color, sel in groups:
+        g = [r for r in pts if sel(r)]
+        if g:
+            ax.scatter([r["speedup"] for r in g], [r["lpips_mean"] for r in g], s=64, color=color, label=name,
+                       edgecolors="white", linewidths=2, zorder=3)
+    placed = []  # (log2 x, y, above?) of labels so far: a close neighbour labelled above -> label below
+    for r in sorted(pts, key=lambda r: r["speedup"]):
+        x, y = np.log2(r["speedup"]), r["lpips_mean"]
+        clash = any(abs(x - px) < 0.45 and abs(y - py) < 0.008 and up for px, py, up in placed)
+        ax.annotate(r["variant"], (r["speedup"], y), xytext=(6, -11 if clash else 4), textcoords="offset points",
+                    fontsize=8, color=ink)
+        placed.append((x, y, not clash))
+    ax.axvline(1.0, color=grid, lw=1, zorder=1)
+    ax.set_xscale("log", base=2)
+    ax.set_xlabel("end-to-end speedup vs 40-step baseline (log2)", color=ink2)
+    ax.set_ylabel("mean per-frame LPIPS vs baseline (lower = closer)", color=ink2)
+    ax.set_title(title, color=ink, loc="left", fontsize=11)
+    ax.grid(True, color=grid, lw=0.8, zorder=0)
+    for sp in ("top", "right"):
+        ax.spines[sp].set_visible(False)
+    for sp in ("left", "bottom"):
+        ax.spines[sp].set_color(grid)
+    ax.tick_params(colors=ink2)
+    from matplotlib.ticker import FuncFormatter
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}x"))
+    ax.legend(frameon=False, loc="center left")
+    fig.tight_layout()
+    fig.savefig(png)
+    plt.close(fig)
+    return png
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--baseline", required=True, help="Per-frame (from-scratch) baseline mp4.")
@@ -410,6 +490,9 @@ def main():
     p.add_argument("--plan-segment-frames", type=int, help="plan_segments segment_frames (17/25 uniform).")
     p.add_argument("--flow", choices=["raft", "farneback"])
     p.add_argument("--device", default="cuda")
+    p.add_argument("--scatter", help="Speed-vs-LPIPS scatter PNG (default <out-dir>/speed_vs_lpips.png).")
+    p.add_argument("--note", action="append", default=[], help="Extra note line(s) under the table.")
+    p.add_argument("--title", default="Per-frame (baseline) vs reuse")
     args = p.parse_args()
 
     out = Path(args.out_dir)
@@ -431,7 +514,7 @@ def main():
         vb = boxes if boxes is not None and len(frames) == n else None
         vj = joins if len(frames) == n else seam_joins(len(frames))
         m = scorer.score(frames, base, vj, win, vb)
-        m.update({k: log[k] for k in ("wall_s", "model_calls", "peak_vram_gb", "log")}, variant=label, mp4=str(mp4))
+        m.update({k: log.get(k) for k in LOG_FIELDS}, variant=label, mp4=str(mp4))
         if base_log["wall_s"] and m["wall_s"]:
             m["speedup"] = round(base_log["wall_s"] / m["wall_s"], 2)
         full[label] = m
@@ -444,8 +527,9 @@ def main():
              f"Backends: LPIPS={bk['lpips']}, flow={bk['flow']}, CLIP={bk['clip']}.",
              "lpips vs baseline (lower = closer); clip_gate_margin > 0 passes the gate's animal check; "
              "flicker_warp_err = flow-warped temporal error, 0-255 (lower = steadier); seam_pop ~1 = invisible join."]
-    md = write_report(rows, args.csv or out / "results.csv", args.md or out / "RESULTS.md",
-                      "Per-frame (baseline) vs reuse", notes)
+    notes += args.note
+    md = write_report(rows, args.csv or out / "results.csv", args.md or out / "RESULTS.md", args.title, notes)
+    write_scatter(rows, args.scatter or out / "speed_vs_lpips.png")
     jp = Path(args.json or out / "results.json")
     jp.write_text(json.dumps({"backends": bk, "joins": joins, "clips": full}, indent=1) + "\n")
     print(f"wrote {md}")

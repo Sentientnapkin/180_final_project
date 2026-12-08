@@ -185,6 +185,38 @@ def fill(frames_kept, stride, method="rife", n_frames=None, guide=None, device="
     return out
 
 
+def retime(frames, count, method="rife", device="cuda"):
+    """Uniformly retime a clip to ``count`` frames over the same span (first / last kept exactly): output j
+    sits at input position j (len - 1) / (count - 1); integer positions copy, fractional ones are
+    synthesised between the two neighbouring input frames (RIFE arbitrary-t, or linear cross-fade)."""
+    frames = np.asarray(frames)
+    n = len(frames)
+    pos = np.arange(count) * (n - 1) / max(count - 1, 1)
+    out = np.zeros((count,) + frames.shape[1:], np.uint8)
+    pending = {}
+    for j, p in enumerate(pos):
+        i0 = int(np.floor(p + 1e-6))
+        f = p - i0
+        if f < 1e-3 or i0 >= n - 1:
+            out[j] = frames[min(i0, n - 1)]
+        elif f > 1 - 1e-3:
+            out[j] = frames[i0 + 1]
+        else:
+            pending.setdefault(i0, []).append((j, f))
+    for i0, items in pending.items():
+        ts = [f for _, f in items]
+        a, b = frames[i0], frames[i0 + 1]
+        if method == "rife":
+            y = _rife_gap(a, b, ts, device)
+        elif method == "linear":
+            y = np.stack([np.clip((1 - t) * a.astype(np.float32) + t * b + 0.5, 0, 255).astype(np.uint8) for t in ts])
+        else:
+            raise ValueError(f"retime method must be rife or linear, not {method}")
+        for (j, _), yy in zip(items, y):
+            out[j] = yy
+    return out
+
+
 # ------------------------------------------------------------------------------------------- validation
 def write_mp4(path, frames, fps):
     path.parent.mkdir(parents=True, exist_ok=True)

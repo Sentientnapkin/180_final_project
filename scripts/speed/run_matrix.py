@@ -49,10 +49,32 @@ KNOBS = {
     "attempt_reuse": dict(steps=20, sigma=0.5, tweak=TWEAK),
     "attempt_scratch": dict(tweak=TWEAK),
 }
+# Phase 2: stacked configs. cache/threshold/cfg_until as above; stride = exp 2 real (segments generated at
+# ~1/stride frame rate, RIFE-retimed to their span); parallel = segments spread over the coordinator's GPUs;
+# parallel_seams = the 4 seam harmonizations too (each on the unharmonized join, applied in order);
+# warm = one untimed warm-up run first (torch.compile / sage1 JIT).
+MAGCFG = dict(cache="magcache", threshold=0.12, cfg_until=0.5)
+CONFIGS = {
+    "mag_cfg": dict(MAGCFG),
+    "exp2_s2": dict(stride=2),
+    "stack_par3": dict(MAGCFG, parallel=True),
+    "stack_par3_pseams": dict(MAGCFG, parallel=True, parallel_seams=True),
+    "stack_s2_par3": dict(MAGCFG, stride=2, parallel=True, parallel_seams=True),
+    "baseline_compile": dict(warm=True),
+    "baseline_sage1": dict(warm=True),
+    "mag_cfg_sage1": dict(MAGCFG, warm=True),
+    # run with --compile: the whole parallel schedule runs once untimed under _warm/, then timed
+    "stack_par3_pseams_compile": dict(MAGCFG, parallel=True, parallel_seams=True, warm=True),
+    "stack_s2_par3_compile": dict(MAGCFG, stride=2, parallel=True, parallel_seams=True, warm=True),
+}
+KNOBS.update(CONFIGS)
 PHASE1 = ["baseline_40step", "teacache", "cfg_trunc", "coarse2fine", "seg_chain_reuse", "attempt_scratch",
           "magcache", "attempt_reuse"]
 DEPS = {"magcache": ["baseline_40step"], "attempt_reuse": ["baseline_40step"]}
-ALL = PHASE1 + ["parallel_segments"]
+SINGLE2 = ["mag_cfg", "exp2_s2", "baseline_compile", "baseline_sage1", "mag_cfg_sage1"]
+PARALLEL = ["parallel_segments", "stack_par3", "stack_par3_pseams", "stack_s2_par3", "stack_par3_pseams_compile",
+            "stack_s2_par3_compile"]
+ALL = PHASE1 + SINGLE2 + PARALLEL
 
 
 # ----------------------------------------------------------------------------------------------------------
@@ -102,11 +124,51 @@ def strip(st):
     return st
 
 
-def run_unit(engine, unit, root, smoke):
+def cfg_opts(base, knobs):
+    """RenderOptions for a CONFIGS entry (segments) and for its seams (no block cache on the seams' short
+    truncated schedule; cfg_until applies to both, as in cfg_trunc)."""
+    seg = replace(base, cfg_until=knobs.get("cfg_until", 1.0))
+    if knobs.get("cache"):
+        seg = replace(seg, cache=knobs["cache"], cache_threshold=knobs["threshold"])
+    return seg, replace(base, cfg_until=knobs.get("cfg_until", 1.0))
+
+
+def config_segment(r, spec, knobs, base, root):
+    """Render + (stride > 1: RIFE-retime to the span) one segment of a CONFIGS variant. -> frames, lat, st."""
+    seg_opts, _ = cfg_opts(base, knobs)
+    mag = None
+    if knobs.get("cache") == "magcache":
+        mag = json.loads((root / "baseline_40step" / "mag_ratios.json").read_text())
+    frames, lat, st = r.segment(spec, seg_opts, mag_ratios=mag)
+    span = spec["last"] - spec["first"] + 1
+    if knobs.get("stride", 1) > 1:
+        import interp
+        t = time.monotonic()
+        frames = interp.retime(frames, span, "rife")
+        st["retime"] = {"from": int(spec["length"]), "to": int(span), "sec": round(time.monotonic() - t, 3)}
+    return frames, lat, st
+
+
+def run_unit(engine, unit, root, smoke, _warm=False):
     import torch
     import engine as eng
 
     name, kind = unit["variant"], unit.get("kind", "clip")
+    if KNOBS.get(name, {}).get("warm") and not _warm and kind == "clip":
+        t = time.monotonic()
+        run_unit(engine, unit, root / "_warm", smoke, _warm=True)
+        warm_sec = round(time.monotonic() - t, 2)
+        res = run_unit(engine, unit, root, smoke, _warm=True)
+        log = json.loads((root / name / "log.json").read_text())
+        log["warmup_sec"] = warm_sec
+        (root / name / "log.json").write_text(json.dumps(log, indent=1))
+        return res
+    root.mkdir(parents=True, exist_ok=True)
+    if root.name == "_warm" and not (root / "baseline_40step").exists():
+        try:
+            (root / "baseline_40step").symlink_to(root.parent / "baseline_40step")
+        except FileExistsError:  # another worker's warm-up made it
+            pass
     d = root / name
     d.mkdir(parents=True, exist_ok=True)
     knobs = KNOBS.get(name, {})
@@ -118,7 +180,8 @@ def run_unit(engine, unit, root, smoke):
     if smoke:
         ca.steps = 4
     r = eng.ChainRenderer(engine, ca)
-    specs = r.specs()
+    stride = knobs.get("stride", 1) if name in CONFIGS else 1
+    specs = r.specs(stride)
     base = r.base_opts()
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
@@ -128,9 +191,28 @@ def run_unit(engine, unit, root, smoke):
            "chain_args": {k: v for k, v in asdict(ca).items()}, "knobs": knobs, "accel": engine.accel,
            "engine_load_sec": round(engine.load_seconds, 1)}
 
+    if kind == "seam":  # parallel seams: one join per GPU, on the unharmonized joined frames
+        parts = [np.load(d / "parts" / f"seg{sp['index']}.npz")["part"] for sp in specs]
+        frames = r.join_parts(parts)
+        _, seam_opts = cfg_opts(base, knobs)
+        res = r.seam_one(frames, unit["seam"], seam_opts)
+        sec = time.monotonic() - t0
+        sd = d / "seams"
+        sd.mkdir(exist_ok=True)
+        start, window, rep, st = res
+        np.savez(sd / f"seam{unit['seam']}.npz", start=start, window=window)
+        log.update(seam=unit["seam"], seam_sec=round(sec, 2), report=rep, stats=strip(st), **call_summary([st]),
+                   peak_alloc_gb=round(torch.cuda.max_memory_allocated() / 2**30, 1),
+                   peak_reserved_gb=round(torch.cuda.max_memory_reserved() / 2**30, 1))
+        (sd / f"seam{unit['seam']}.json").write_text(json.dumps(log, indent=1))
+        return {"variant": name, "seam": unit["seam"], "sec": round(sec, 2)}
+
     if kind == "segment":  # parallel_segments: one segment per GPU
         spec = specs[unit["segment"]]
-        frames, lat, st = r.segment(spec, base)
+        if name in CONFIGS:
+            frames, lat, st = config_segment(r, spec, knobs, base, root)
+        else:
+            frames, lat, st = r.segment(spec, base)
         part = r.place(spec, frames)
         pd = d / "parts"
         pd.mkdir(exist_ok=True)
@@ -146,6 +228,13 @@ def run_unit(engine, unit, root, smoke):
     if kind == "finalize":
         for spec in specs:
             parts.append(np.load(d / "parts" / f"seg{spec['index']}.npz")["part"])
+    elif name in CONFIGS:
+        for spec in specs:
+            ts = time.monotonic()
+            frames, lat, st = config_segment(r, spec, knobs, base, root)
+            parts.append(r.place(spec, frames))
+            seg_stats.append(st)
+            seg_secs.append(round(time.monotonic() - ts, 2))
     else:
         mag = None
         if name == "magcache":
@@ -187,7 +276,17 @@ def run_unit(engine, unit, root, smoke):
             seg_secs.append(round(time.monotonic() - ts, 2))
     tseam = time.monotonic()
     seam_opts = replace(base, cfg_until=knobs["cfg_until"]) if name == "cfg_trunc" else base
-    raw, preserved, seams, seam_stats = r.finish(parts, seam_opts)
+    if name in CONFIGS:
+        seam_opts = cfg_opts(base, knobs)[1]
+    seam_results = None
+    if kind == "finalize" and knobs.get("parallel_seams"):
+        seam_results, seam_logs = [], []
+        for i in range(len(specs) - 1):
+            z = np.load(d / "seams" / f"seam{i}.npz")
+            sl = json.loads((d / "seams" / f"seam{i}.json").read_text())
+            seam_logs.append(sl)
+            seam_results.append((int(z["start"]), z["window"], sl["report"], sl["stats"]))
+    raw, preserved, seams, seam_stats = r.finish(parts, seam_opts, seam_results)
     seam_sec = time.monotonic() - tseam
     torch.cuda.synchronize()
     render_sec = time.monotonic() - t0
@@ -212,8 +311,15 @@ def run_unit(engine, unit, root, smoke):
         segs = [json.loads((d / "parts" / f"seg{i}.json").read_text()) for i in range(len(specs))]
         log["parallel_segment_sec"] = [s["segment_sec"] for s in segs]
         log["parallel_segment_gpus"] = [s["gpu"] for s in segs]
+        log["segment_stats"] = [s["stats"] for s in segs]
+        log["segments_calls"] = call_summary([s["stats"] for s in segs])
+        if seam_results is not None:
+            log["parallel_seam_sec"] = [s["seam_sec"] for s in seam_logs]
+            log["parallel_seam_gpus"] = [s["gpu"] for s in seam_logs]
+        # seam calls are already in log (from the stored seam stats); add the segments'
         for k in ("model_calls", "full_calls", "skipped_calls", "full_res_equiv_calls"):
             log[k] += sum(s[k] for s in segs)
+        segs = segs + (seam_logs if seam_results is not None else [])
         log["peak_alloc_gb"] = max([log["peak_alloc_gb"]] + [s["peak_alloc_gb"] for s in segs])
         log["peak_reserved_gb"] = max([log["peak_reserved_gb"]] + [s["peak_reserved_gb"] for s in segs])
     (d / "log.json").write_text(json.dumps(log, indent=1))
@@ -230,7 +336,7 @@ def worker_main(a):
     for line in sys.stdin:
         unit = json.loads(line)
         try:
-            res = run_unit(e, unit, root, a.smoke)
+            res = run_unit(e, unit, root / unit["subroot"] if unit.get("subroot") else root, a.smoke)
             res["ok"] = True
         except Exception:
             traceback.print_exc()
@@ -281,6 +387,14 @@ def diff(a, b):
             "lpips": lp, "lpips_worst_frame": worst, "lpips_worst": worst_v}
 
 
+def seg_lengths(stride=1):
+    """Generated length per segment of the default 49-frame plan (stride > 1: reduced_length)."""
+    import run_chained_morph as cm
+    from engine import reduced_length
+    _, _, segs = cm.plan_segments(49)
+    return [L if stride == 1 else reduced_length(b - a + 1, stride) for a, b, L, _ in segs]
+
+
 def summarize(root, variants, phase_wall, smoke):
     base_dir = root / "baseline_40step"
     base_raw = np.load(base_dir / "frames_raw.npz")["frames"] if (base_dir / "frames_raw.npz").exists() else None
@@ -295,13 +409,14 @@ def summarize(root, variants, phase_wall, smoke):
         entry = {k: log.get(k) for k in ("render_sec", "segments_sec_sum", "seams_sec", "segment_sec", "model_calls",
                                          "full_calls", "skipped_calls", "full_res_equiv_calls", "peak_alloc_gb",
                                          "peak_reserved_gb", "engine_load_sec", "accel", "cache_counters")}
-        if v == "parallel_segments":
+        if v in PARALLEL:
             wall_file = root / v / "wall.json"
-            if phase_wall is not None:
-                wall_file.write_text(json.dumps({"wall_parallel_sec": phase_wall}))
+            pw = (phase_wall or {}).get(v)
+            if pw is not None:
+                wall_file.write_text(json.dumps({"wall_parallel_sec": pw}))
             elif wall_file.exists():
-                phase_wall = json.loads(wall_file.read_text())["wall_parallel_sec"]
-            entry["wall_parallel_sec"] = phase_wall
+                pw = json.loads(wall_file.read_text())["wall_parallel_sec"]
+            entry["wall_parallel_sec"] = pw
             entry["parallel_segment_sec"] = log.get("parallel_segment_sec")
         if base_raw is not None and v != "baseline_40step":
             entry["vs_baseline_raw"] = diff(raw, base_raw)
@@ -335,13 +450,26 @@ def coordinator(a):
     root.mkdir(parents=True, exist_ok=True)
     variants = a.variants or ALL
     units = [{"variant": v, "kind": "clip", "deps": [d for d in DEPS.get(v, []) if d in variants]}
-             for v in PHASE1 if v in variants]
-    p1 = [u["variant"] for u in units]
-    if "parallel_segments" in variants:
-        segs = [f"parallel_segments#seg{i}" for i in range(5)]
-        units += [{"variant": "parallel_segments", "kind": "segment", "segment": i, "id": segs[i], "deps": p1}
-                  for i in range(5)]
-        units.append({"variant": "parallel_segments", "kind": "finalize", "id": "parallel_segments", "deps": segs})
+             for v in PHASE1 + SINGLE2 if v in variants]
+    prev = [u["variant"] for u in units]  # parallel variants run alone, one after another, after all clips
+    for v in PARALLEL:
+        if v not in variants:
+            continue
+        knobs = KNOBS.get(v, {})
+        seg_len = seg_lengths(knobs.get("stride", 1))
+        order = sorted(range(len(seg_len)), key=lambda i: -seg_len[i])  # longest first (LPT)
+        for sub in (["_warm"] if knobs.get("warm") else []) + [""]:
+            tag = f"{sub}/{v}" if sub else v
+            segs = [f"{tag}#seg{i}" for i in order]
+            units += [{"variant": v, "subroot": sub, "kind": "segment", "segment": i, "id": f"{tag}#seg{i}",
+                       "deps": prev} for i in order]
+            last = segs
+            if knobs.get("parallel_seams"):
+                last = [f"{tag}#seam{i}" for i in range(len(seg_len) - 1)]
+                units += [{"variant": v, "subroot": sub, "kind": "seam", "seam": i, "id": last[i], "deps": segs}
+                          for i in range(len(last))]
+            units.append({"variant": v, "subroot": sub, "kind": "finalize", "id": tag, "deps": last})
+            prev = [tag]
     for u in units:
         u.setdefault("id", u["variant"])
     cond = threading.Condition()
@@ -380,8 +508,8 @@ def coordinator(a):
                             cond.notify_all()
                             continue
                         cond.wait()
-                    if unit is not None and unit["kind"] == "segment":
-                        phase.setdefault("start", time.monotonic())
+                    if unit is not None and unit["kind"] in ("segment", "seam") and not unit.get("subroot"):
+                        phase.setdefault(unit["variant"], {}).setdefault("start", time.monotonic())
                 if unit is None:
                     break
                 t = time.monotonic()
@@ -391,8 +519,8 @@ def coordinator(a):
                 print(f"[gpu{gpu}] done {unit['id']} {time.monotonic() - t:.1f}s {json.dumps(res)[:400]}", flush=True)
                 with cond:
                     (done if res.get("ok") else failed).add(unit["id"])
-                    if unit["kind"] == "finalize":
-                        phase["end"] = time.monotonic()
+                    if unit["kind"] == "finalize" and not unit.get("subroot"):
+                        phase[unit["variant"]]["end"] = time.monotonic()
                     cond.notify_all()
             p.stdin.close()
             p.wait()
@@ -402,9 +530,11 @@ def coordinator(a):
         th.start()
     for th in threads:
         th.join()
-    wall = round(phase["end"] - phase["start"], 2) if "end" in phase else None
+    wall = {v: round(ph["end"] - ph["start"], 2) for v, ph in phase.items() if "end" in ph}
+    for v, w in wall.items():  # write now: summarize (CPU LPIPS) can take minutes
+        (root / v / "wall.json").write_text(json.dumps({"wall_parallel_sec": w}))
     print(f"failed: {sorted(failed)}  parallel wall: {wall}", flush=True)
-    summarize(root, variants, wall, a.smoke)
+    summarize(root, [v for v in ALL if v in variants or (root / v / "log.json").exists()], wall, a.smoke)
     return int(bool(failed))
 
 
@@ -426,8 +556,8 @@ def main():
     if a.summarize_only:
         summarize(Path(a.out_root), a.variants or ALL, None, a.smoke)
         return 0
-    if any(g not in range(0, 5) for g in a.gpus):
-        ap.error("only GPUs 0-4 may be used")
+    if any(g not in (1, 2, 4) for g in a.gpus):
+        ap.error("only GPUs 1, 2, 4 may be used (0/3/7 and 5/6 belong to other jobs)")
     return coordinator(a)
 
 
