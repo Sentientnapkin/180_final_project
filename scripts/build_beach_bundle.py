@@ -86,6 +86,30 @@ PROMPTS["forward_single"] = (
     f"body keeps running as {_LION} in a natural four-legged gallop. Only one subject is ever in frame. "
     "Side view, steady tracking camera, sunlit backlit coastal rim lighting, feet and paws pressing into "
     "the wet sand with soft contact shadows and reflections, gentle ocean waves behind.")
+# Wave 3 round-trip anti-duplicate prompt (no morph vocabulary).
+PROMPTS["roundtrip_single"] = (
+    "One single figure only: a man in a dark blue hoodie and black shorts runs to the right along a wet "
+    "sandy beach; in one continuous motion he leans forward, drops onto all fours and the same single body "
+    f"runs on as {_LION} in a natural four-legged gallop, then rises back onto two legs and finishes the run "
+    "upright as the same man. Only one subject is ever in frame. Side view, steady tracking camera, sunlit "
+    "backlit coastal rim lighting, feet and paws pressing into the wet sand with soft contact shadows and "
+    "reflections, gentle ocean waves behind.")
+# Wave 3 J text conditions (one subject each) and M two-beat lunge choreography.
+PROMPTS["single_runner"] = (
+    "One single figure only: a man in a dark blue hoodie and black shorts runs to the right along a wet sandy "
+    "beach with a natural running stride. Side view, steady tracking camera, sunlit backlit coastal rim "
+    "lighting, feet pressing into the wet sand with soft contact shadows and reflections, gentle ocean waves behind.")
+PROMPTS["single_lion"] = (
+    f"One single animal only: {_LION} runs to the right along a wet sandy beach in a natural four-legged gallop. "
+    "Side view, steady tracking camera, sunlit backlit coastal rim lighting, paws pressing into the wet sand "
+    "with soft contact shadows and reflections, gentle ocean waves behind.")
+PROMPTS["roundtrip_lunge"] = (
+    "One single figure only, two beats. Beat one: a man in a dark blue hoodie and black shorts runs to the right "
+    "along a wet sandy beach, lunges low and forward, hands reaching for the sand, and the same single body "
+    f"lands in a four-legged gallop as {_LION}. Beat two: the lion pushes up off its forepaws, rises onto two "
+    "legs and the same body finishes the run upright as the man. Only one subject is ever in frame. Side view, "
+    "steady tracking camera, sunlit backlit coastal rim lighting, feet and paws pressing into the wet sand with "
+    "soft contact shadows and reflections, gentle ocean waves behind.")
 # Wan2.1 latent slots: 0 = frame 0, then 4-frame chunks 1-4 ... 45-48.
 LATENT_STARTS = {0} | set(range(1, FRAMES, 4))
 LATENT_ENDS = {0} | set(range(4, FRAMES, 4))
@@ -386,18 +410,31 @@ def animal_fg(frames, plate, threshold=45):
     return out
 
 
-def tight_corridor(reg, dilate_px=16, shadow_px=8, sweep_px=24, free=(5, 40)):
+def roundtrip_phase(f, out=(5, 20), back=(29, 44)):
+    """Animal share of the round-trip corridor subject: 0 -> 1 over ``out``, 1 in between, 1 -> 0
+    over ``back``, 0 outside (runner locks)."""
+    if f < out[0] or f > back[1]:
+        return 0.0
+    if f <= out[1]:
+        return (f - out[0]) / max(out[1] - out[0], 1)
+    if f < back[0]:
+        return 1.0
+    return (back[1] - f) / max(back[1] - back[0], 1)
+
+
+def tight_corridor(reg, dilate_px=16, shadow_px=8, sweep_px=24, free=(5, 40), roundtrip=False):
     """Moving single-body corridor. Per frame ONE convex hull whose subject follows the transition:
     runner R1 only in the first quarter of the free span ``free``, hull(R1 U placed animal footprint)
     in the middle half, animal footprint only in the last quarter (no room left for an upright
     runner beside the lion, or a lion beside the runner). Dilated by ``dilate_px``, plus the measured
     shadow (dilated ``shadow_px``) and a short straight-down foot-contact sweep; snapped to 8 px VAE
-    cells and clipped to R2 so Region 3 is unchanged."""
+    cells and clipped to R2 so Region 3 is unchanged. ``roundtrip``: the animal share follows
+    ``roundtrip_phase`` (runner 5-8, union 9-16, animal 17-32, union 33-40, runner 41-44)."""
     r1, r2, shadow = reg["r1"], reg["r2"], reg["shadow"]
     animal = reg["animal_alpha"].astype(np.float32) > 0.5
     out = np.zeros_like(r2)
     for f in range(FRAMES):
-        w = (f - free[0]) / max(free[1] - free[0], 1)
+        w = roundtrip_phase(f) if roundtrip else (f - free[0]) / max(free[1] - free[0], 1)
         subject = r1[f] if w < 0.25 else animal[f] if w > 0.75 else r1[f] | animal[f]
         body = hull(subject)
         low = body & (np.arange(HEIGHT)[:, None] > np.where(body)[0].max() - 12)
@@ -519,8 +556,9 @@ def cmd_bundle(args):
     task = load_task()
     with np.load(args.regions) as z:
         r2, wide = z["r2"], z["wide"]
-        if args.corridor == "tight":
-            r2 = tight_corridor({k: z[k] for k in ("r1", "r2", "shadow", "animal_alpha")}, args.tight_dilate)
+        if args.corridor in ("tight", "tight_rt"):
+            r2 = tight_corridor({k: z[k] for k in ("r1", "r2", "shadow", "animal_alpha")}, args.tight_dilate,
+                                roundtrip=args.corridor == "tight_rt")
     reg, _ = regions(task, args.animal) if args.variant == "sparse" else (None, None)
     extra = {}
     if args.variant == "transition":
@@ -569,7 +607,7 @@ def main():
     b.add_argument("--abest", help="transition: A_best render MP4 (832x480, 49 f).")
     b.add_argument("--hybrid", help="transition: hybrid anchor .npz from the hybrid subcommand.")
     b.add_argument("--prompt", choices=tuple(PROMPTS), default="forward", help="transition prompt key.")
-    b.add_argument("--corridor", choices=("r2", "tight"), default="r2",
+    b.add_argument("--corridor", choices=("r2", "tight", "tight_rt"), default="r2",
                    help="transition/corridor generate region: audit R2 or the tight single-body corridor.")
     b.add_argument("--tight_dilate", type=int, default=16, help="tight corridor hull dilation (px).")
     b.add_argument("--out", required=True)

@@ -14,7 +14,7 @@ fg-cropped CLIP human/animal curves, peak adjacent LPIPS jump + frame, self-flow
 centroid acceleration spike). Clips not at 832x480 are resized (INTER_CUBIC) to 832x480 first;
 they are flagged. --plot writes the per-frame CLIP margin curves (small multiples by label prefix).
 
-Usage: beach_wave_metrics.py --regions regions.npz --out metrics.json [--abest a.mp4] [--plot p.png]
+Usage: beach_wave_metrics.py --regions regions.npz [--task task.npz] --out metrics.json [--abest a.mp4] [--plot p.png]
        label=path.mp4[:animal[:START,END]] ...   (START/END in {src, abest}; default src,src)
        beach_wave_metrics.py --plot_only metrics.json --plot p.png
 """
@@ -169,6 +169,7 @@ def plot_curves(results, path):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--regions")
+    p.add_argument("--task", default=str(TASK), help="task.npz (source, clean_plate, SAM 2 parts); default beach.")
     p.add_argument("--out")
     p.add_argument("--abest", help="A_best render, the endpoint target for ends marked 'abest'.")
     p.add_argument("--plot", help="Write CLIP-margin curves PNG.")
@@ -185,7 +186,7 @@ def main():
     from transformers import AutoImageProcessor, AutoModel, CLIPModel, CLIPProcessor
 
     dev = "cuda"
-    with np.load(TASK) as z:
+    with np.load(args.task) as z:
         source, plate = z["source"], z["clean_plate"]
         runner = z["head"] | z["torso"] | z["limbs"]
     with np.load(args.regions) as z:

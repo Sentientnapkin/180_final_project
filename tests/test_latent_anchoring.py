@@ -155,5 +155,131 @@ class SchedulerTest(unittest.TestCase):
         self.assertTrue(any(r["kind"] == "corrector" for r in proj.trace))
 
 
+
+def part_maps(h=H, w=W, bands=((1, 2), (2, 4), (4, 5))):
+    """Head (top rows), torso (middle), legs (bottom) inside the r12 columns, [13, h, w]."""
+    parts = {k: np.zeros((la.SLOTS, h, w), np.float32) for k in ("head", "torso", "legs")}
+    for k, (a, b) in zip(("head", "torso", "legs"), bands):
+        parts[k][:, a:b, 2:7] = 1
+    return parts
+
+
+class RoundTripClockTest(unittest.TestCase):
+    def test_spec_curves(self):
+        np.testing.assert_allclose(la.P_RT_H[[0, 1, 11, 12]], 0.85)
+        np.testing.assert_allclose(la.P_RT_H[2:11], 0)
+        np.testing.assert_allclose(la.P_RT_A[5:8], 0.85)
+        self.assertEqual(int((la.P_RT_A > 0).sum()), 3)
+        np.testing.assert_allclose(la.P_ASYM_A[4:7], 0.85)
+        self.assertEqual(int((la.P_ASYM_A > 0).sum()), 3)
+
+    def test_shift_curve(self):
+        c = la.P_RT_A
+        np.testing.assert_allclose(np.nonzero(la.shift_curve(c, -1))[0], [4, 5, 6])  # head: early
+        np.testing.assert_allclose(np.nonzero(la.shift_curve(c, 1))[0], [6, 7, 8])  # legs: late
+        np.testing.assert_allclose(la.shift_curve(la.P_RT_H, 1)[[0, 1, 2, 12]], 0.85)  # edge clamp
+
+    def test_no_parts_equals_prototype_p(self):
+        r = r12_map()
+        a = la.clock_schedule(r, la.P_FORWARD_H, la.P_FORWARD_A)
+        b = la.prototype_p_forward(r)
+        for step in (0, 35, 40):
+            la_, lb = a.lambdas(step, 40), b.lambdas(step, 40)
+            for k in ("H", "A"):
+                np.testing.assert_allclose(la_[k], lb[k], atol=1e-6)
+
+    def test_free_mode_hard(self):
+        self.assertEqual(la.gamma(40, 40, 0.3, "hard"), 0.0)
+        self.assertEqual(la.gamma(28, 40, 0.3, "hard"), 1.0)
+        self.assertEqual(la.gamma(29, 40, 0.3, "hard"), 0.0)
+        s = la.clock_schedule(r12_map(), la.P_RT_H, la.P_RT_A, max_lambda=0.65, free_tail=0.3,
+                              gamma_regions="all", free_mode="hard")
+        self.assertAlmostEqual(float(s.lambdas(0, 40)["A"].max()), 0.65, places=5)
+        self.assertEqual(float(s.lambdas(35, 40)["A"].max()), 0.0)
+        self.assertEqual(float(s.lambdas(35, 40)["H"].max()), 0.0)
+
+
+class PartClockTest(unittest.TestCase):
+    def setUp(self):
+        # Taller grid so feathering (sigma 1.5) leaves distinct part cores: head rows 1-5, torso 6-12, legs 13-18.
+        self.r = np.zeros((la.SLOTS, 20, 10), np.float32)
+        self.r[:, 0:20, 1:9] = 1
+        parts = part_maps(20, 10, ((1, 6), (6, 13), (13, 19)))
+        self.s = la.clock_schedule(self.r, la.P_RT_H, la.P_RT_A, parts, parts, la.Q_OFFSETS)
+        self.lam = self.s.lambdas(0, 40)
+
+    def core(self, key, rows):
+        return np.array([self.lam[key][s, rows, 3:6].mean() for s in range(la.SLOTS)])
+
+    def test_staggered_head_torso_legs(self):
+        head, torso, legs = self.core("A", 3), self.core("A", 9), self.core("A", 16)
+        first = [int(np.argmax(c > 0.4)) for c in (head, torso, legs)]
+        self.assertEqual(first, sorted(first))
+        self.assertLess(first[0], first[2])  # head adopts the animal before the legs
+        hh, hl = self.core("H", 3), self.core("H", 16)
+        self.assertLess(hh[1], hl[1])  # head releases the human anchor first (slot 1)
+        self.assertGreater(hh[10], hl[10])  # and re-adopts it first on the way back
+
+    def test_bounds(self):
+        total = self.lam["H"] + self.lam["A"]
+        self.assertLessEqual(float(total.max()), 1.0 + 1e-6)
+        self.assertGreaterEqual(min(float(v.min()) for v in self.lam.values()), 0.0)
+        np.testing.assert_allclose(self.lam["H"][:, 0, 0], 0.85)  # R3 (column 0) untouched by Q
+
+    def test_feather_partition(self):
+        w = la.part_weights(part_maps())
+        self.assertLessEqual(float(sum(w.values()).max()), 1.0 + 1e-6)
+        self.assertGreater(float(w["head"][0, 2, 4]), 0.0)  # feathered across the head/torso seam
+
+    def test_pixel_part_masks(self):
+        f, h, w = 49, 40, 64
+        head, torso, limbs = (np.zeros((f, h, w), bool) for _ in range(3))
+        head[:, 2:6, 30:36] = True
+        torso[:, 6:22, 28:38] = True
+        limbs[:, 12:18, 38:42] = True  # arm (above hip)
+        limbs[:, 22:38, 29:37] = True  # legs
+        rp = la.runner_part_masks(head, torso, limbs)
+        self.assertTrue(rp["legs"][0, 30, 32] and not rp["legs"][0, 14, 40])
+        self.assertTrue(rp["torso"][0, 14, 40])  # arm rides the torso clock
+        bad_head = np.zeros_like(head)
+        bad_head[:, 1:3, 0:3] = True  # mis-tracked object far from the body
+        self.assertTrue(la.runner_part_masks(bad_head, torso, limbs)["head"][0, 6, 30])
+        fg = np.zeros((f, h, w), bool)
+        fg[:, 10:30, 10:50] = True
+        ap = la.animal_part_masks(fg, "right")
+        self.assertTrue(ap["head"][0, 12, 48] and ap["legs"][0, 29, 12] and ap["torso"][0, 15, 20])
+        self.assertTrue(la.animal_part_masks(fg, "left")["head"][0, 12, 11])
+
+
+class CrossAttnBlendTest(unittest.TestCase):
+    def test_slot_weights(self):
+        w = la.slot_blend_weights(la.P_RT_H, la.P_RT_A)
+        np.testing.assert_allclose(w, [0, 0, .25, .5, .75, 1, 1, 1, .75, .5, .25, 0, 0], atol=1e-6)
+
+    def test_processor_blends_per_slot(self):
+        from diffusers.models.transformers.transformer_wan import WanAttention, WanAttnProcessor
+        torch.manual_seed(0)
+        attn = WanAttention(dim=32, heads=2, dim_head=16, cross_attention_dim_head=16,
+                            processor=WanAttnProcessor()).eval()
+        base = attn.processor
+        L, per_slot = 5, 4
+        w = np.linspace(0, 1, la.SLOTS)
+        proc = la.CrossAttnBlendProcessor(base, w, text_len=L)
+        x = torch.randn(1, la.SLOTS * per_slot, 32)
+        e_h, e_a = torch.randn(1, L, 32), torch.randn(1, L, 32)
+        with torch.no_grad():
+            out = proc(attn, x, torch.cat([e_h, e_a], 1))
+            o_h, o_a = base(attn, x, e_h), base(attn, x, e_a)
+            same = proc(attn, x, torch.cat([e_h, e_h], 1))
+            passthrough = proc(attn, x, e_h)
+        wt = torch.tensor(w, dtype=torch.float32).repeat_interleave(per_slot)[None, :, None]
+        torch.testing.assert_close(out, (1 - wt) * o_h + wt * o_a, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(out[:, :per_slot], o_h[:, :per_slot])
+        torch.testing.assert_close(out[:, -per_slot:], o_a[:, -per_slot:])
+        torch.testing.assert_close(same, o_h)
+        torch.testing.assert_close(passthrough, o_h)
+        self.assertEqual(proc.calls, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

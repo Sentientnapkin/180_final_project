@@ -42,6 +42,19 @@ VAE_STRIDE = 8
 P_FORWARD_H = np.array([0.85, 0.85, 0.85, 0.50, 0.15, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
 P_FORWARD_A = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.15, 0.50, 0.85, 0.85, 0.85])
 P_R3_H = np.full(SLOTS, SPEC_MAX)
+# Wave 3 round trip (runner -> lion -> runner): runner strong 0-1 & 11-12, lion strong 5-7, free 2-4 & 8-10.
+P_RT_H = np.array([0.85, 0.85, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.85, 0.85])
+P_RT_A = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.85, 0.85, 0.85, 0.0, 0.0, 0.0, 0.0, 0.0])
+# Asymmetric round trip: lion peak earlier at 4-6, longer return leg 7-10.
+P_ASYM_H = P_RT_H.copy()
+P_ASYM_A = np.array([0.0, 0.0, 0.0, 0.0, 0.85, 0.85, 0.85, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+CURVES = {"p_forward": (P_FORWARD_H, P_FORWARD_A), "p_roundtrip": (P_RT_H, P_RT_A),
+          "p_roundtrip_asym": (P_ASYM_H, P_ASYM_A)}
+# Q async part clocks: slot offset per body part (negative = earlier). The head releases the human
+# anchor and adopts the animal anchor one slot early (and on the way back releases the animal and
+# re-adopts the human one slot early); torso on the base clock; legs one slot late.
+Q_OFFSETS = {"head": -1, "torso": 0, "legs": 1}
+Q_FEATHER_SIGMA = 1.5  # latent px
 
 
 def frame_slot(frame: int) -> int:
@@ -53,15 +66,100 @@ def slot_frames(slot: int) -> list[int]:
     return [0] if slot == 0 else list(range(4 * slot - 3, 4 * slot + 1))
 
 
-def gamma(step: int, num_steps: int, free_tail: float = 0.2) -> float:
+def gamma(step: int, num_steps: int, free_tail: float = 0.2, mode: str = "ramp") -> float:
     """Anchor gate for the sample at sigmas[step] (produced by ``step`` solver steps):
-    1.0 through the first (1 - free_tail) of the steps, then linear to 0.0 at the last step."""
+    1.0 through the first (1 - free_tail) of the steps, then ``ramp``: linear to 0.0 at the last
+    step, or ``hard``: 0.0 (the final free_tail of the steps is completely unanchored)."""
     if free_tail <= 0:
         return 1.0
     start = (1.0 - free_tail) * num_steps
     if step <= start:
         return 1.0
+    if mode == "hard":
+        return 0.0
     return float(max(0.0, (num_steps - step) / (num_steps - start)))
+
+
+def shift_curve(curve: np.ndarray, offset: int) -> np.ndarray:
+    """Slot-shift a [13] clock: out[s] = curve[clip(s - offset)] (offset -1 = one slot earlier)."""
+    idx = np.clip(np.arange(SLOTS) - offset, 0, SLOTS - 1)
+    return np.asarray(curve, np.float32)[idx]
+
+
+def feather(maps: np.ndarray, sigma: float = Q_FEATHER_SIGMA) -> np.ndarray:
+    """Gaussian feather [13, h, w] maps spatially (sigma in latent px; slots are independent)."""
+    from scipy.ndimage import gaussian_filter
+    return np.clip(gaussian_filter(maps.astype(np.float32), sigma=(0, sigma, sigma), mode="nearest"), 0, 1)
+
+
+def part_weights(parts: dict[str, np.ndarray], sigma: float = Q_FEATHER_SIGMA) -> dict[str, np.ndarray]:
+    """Feathered part maps normalized to a soft partition (sum over parts <= 1 per cell)."""
+    f = {k: feather(v, sigma) for k, v in parts.items()}
+    total = sum(f.values())
+    scale = 1.0 / np.maximum(total, 1.0)
+    return {k: v * scale for k, v in f.items()}
+
+
+def runner_part_masks(head: np.ndarray, torso: np.ndarray, limbs: np.ndarray) -> dict[str, np.ndarray]:
+    """SAM 2 head / torso / limbs [49, H, W] -> head, torso (incl. arms), legs. Limb pixels below the
+    hip line are legs; limb pixels above it are arms and ride the torso clock. Hip = min(95th-percentile
+    torso row, 55% of the body height) so a torso mask that runs down to the feet (road clip) still splits. A head mask that does not touch the dilated torso (a mis-tracked object, as on the road
+    clip) is replaced by the top 15% of the runner silhouette."""
+    import cv2
+    out = {k: np.zeros_like(head) for k in ("head", "torso", "legs")}
+    rows = np.arange(head.shape[1])[:, None]
+    for f in range(head.shape[0]):
+        hd = head[f]
+        t_dil = cv2.dilate(torso[f].astype(np.uint8), np.ones((15, 15), np.uint8)).astype(bool)
+        if not (hd & t_dil).any() and torso[f].any():
+            body = torso[f] | limbs[f]
+            ys = np.where(body)[0]
+            hd = body & (rows < ys.min() + 0.15 * (ys.max() - ys.min()))
+        body = torso[f] | limbs[f]
+        ty, by = np.where(torso[f])[0], np.where(body)[0]
+        hip = head.shape[1]
+        if len(by):
+            hip = by.min() + 0.55 * (by.max() - by.min())
+            if len(ty):
+                hip = min(hip, np.percentile(ty, 95))
+        legs = body & (rows >= hip) & ~hd
+        out["head"][f] = hd
+        out["legs"][f] = legs
+        out["torso"][f] = (torso[f] | limbs[f]) & ~legs & ~hd
+    return out
+
+
+def animal_part_masks(fg: np.ndarray, facing: str = "right", head_front: float = 0.28,
+                      head_low: float = 0.65, belly: float = 0.60) -> dict[str, np.ndarray]:
+    """Animal silhouette [49, H, W] -> head / torso / legs by geometric correspondence in its bbox
+    (the animal anchor has no part masks): head = front ``head_front`` of the bbox width above
+    ``head_low`` of its height; legs = below the ``belly`` line (outside the head); torso = rest."""
+    out = {k: np.zeros_like(fg) for k in ("head", "torso", "legs")}
+    for f in range(fg.shape[0]):
+        ys, xs = np.where(fg[f])
+        if not len(ys):
+            continue
+        x0, x1, y0, y1 = xs.min(), xs.max(), ys.min(), ys.max()
+        u = (np.arange(fg.shape[2]) - x0) / max(x1 - x0, 1)
+        if facing == "left":
+            u = 1.0 - u
+        v = (np.arange(fg.shape[1]) - y0) / max(y1 - y0, 1)
+        head = fg[f] & (u[None, :] >= 1 - head_front) & (v[:, None] <= head_low)
+        legs = fg[f] & (v[:, None] > belly) & ~head
+        out["head"][f], out["legs"][f], out["torso"][f] = head, legs, fg[f] & ~head & ~legs
+    return out
+
+
+def slot_blend_weights(h_curve: np.ndarray, a_curve: np.ndarray) -> np.ndarray:
+    """J weight w(s) from the P subject clock: lion share a / (h + a) on anchored slots, linearly
+    interpolated across the free (zero-lambda) slots; 0 = human text, 1 = animal text."""
+    h, a = np.asarray(h_curve, np.float64), np.asarray(a_curve, np.float64)
+    known = (h + a) > 0
+    if not known.any():
+        raise ValueError("clock has no anchored slot")
+    s = np.arange(SLOTS)
+    share = np.where(known, a / np.where(known, h + a, 1), 0)
+    return np.interp(s, s[known], share[known]).astype(np.float32)
 
 
 def latent_region(mask_px: np.ndarray, reduce: str = "any") -> np.ndarray:
@@ -90,6 +188,7 @@ class AnchorSchedule:
     terms: list[AnchorTerm]
     max_lambda: float = SPEC_MAX
     free_tail: float = 0.2
+    free_mode: str = "ramp"
     _static: dict = field(default_factory=dict, init=False, repr=False)
     _gated: dict = field(default_factory=dict, init=False, repr=False)
 
@@ -113,7 +212,7 @@ class AnchorSchedule:
         return sorted({t.anchor for t in self.terms})
 
     def lambdas(self, step: int, num_steps: int) -> dict[str, np.ndarray]:
-        g = gamma(step, num_steps, self.free_tail)
+        g = gamma(step, num_steps, self.free_tail, self.free_mode)
         return {k: self._static[k] + g * self._gated[k] for k in self.anchors}
 
     def slot_profile(self, step: int = 0, num_steps: int = 1) -> dict[str, list[float]]:
@@ -136,6 +235,28 @@ def prototype_p_forward(r12: np.ndarray, max_lambda: float = SPEC_MAX, free_tail
         AnchorTerm("H", P_FORWARD_H.copy(), r12, gate_subject, "r12_human"),
         AnchorTerm("A", P_FORWARD_A.copy(), r12, gate_subject, "r12_animal"),
     ], max_lambda=max_lambda, free_tail=free_tail)
+
+
+def clock_schedule(r12: np.ndarray, h_curve: np.ndarray, a_curve: np.ndarray,
+                   h_parts: dict[str, np.ndarray] | None = None, a_parts: dict[str, np.ndarray] | None = None,
+                   offsets: dict[str, int] | None = None, max_lambda: float = SPEC_MAX, free_tail: float = 0.2,
+                   gamma_regions: str = "r3", free_mode: str = "ramp") -> AnchorSchedule:
+    """P with optional Q part clocks. R3 -> H (gated); inside R1+2 each anchor's clock is split over
+    a soft partition of feathered part maps (``part_weights``), each part's curve slot-shifted by
+    ``offsets[part]``; the remainder of R1+2 follows the unshifted clock. No parts == plain P."""
+    r12 = r12.astype(np.float32)
+    gate_subject = gamma_regions == "all"
+    terms = [AnchorTerm("H", P_R3_H.copy(), 1.0 - r12, True, "r3_bg")]
+    offsets = offsets or {}
+    for anchor, curve, parts in (("H", h_curve, h_parts), ("A", a_curve, a_parts)):
+        w = part_weights(parts) if parts else {}
+        rest = 1.0 - sum(w.values()) if w else np.ones_like(r12)
+        for name, wp in w.items():
+            terms.append(AnchorTerm(anchor, shift_curve(curve, offsets.get(name, 0)), r12 * wp, gate_subject,
+                                    f"r12_{anchor}_{name}"))
+        terms.append(AnchorTerm(anchor, np.asarray(curve, np.float32).copy(), r12 * rest, gate_subject,
+                                f"r12_{anchor}_rest"))
+    return AnchorSchedule(terms, max_lambda=max_lambda, free_tail=free_tail, free_mode=free_mode)
 
 
 def noised(z0: torch.Tensor, eps: torch.Tensor, sigma: float) -> torch.Tensor:
@@ -177,7 +298,7 @@ class LatentProjector:
         out = project(sample, sigma, self.eps, self.anchors, lam)
         d = (out - sample).float()
         self.trace.append({"step": step, "sigma": round(float(sigma), 5), "kind": kind,
-                           "gamma": gamma(step, self.num_steps, self.schedule.free_tail),
+                           "gamma": gamma(step, self.num_steps, self.schedule.free_tail, self.schedule.free_mode),
                            "delta_rms": round(float(d.pow(2).mean().sqrt()), 5)})
         return out
 
@@ -224,7 +345,48 @@ def verify_flow_parameterization(scheduler) -> dict:
             "num_sigmas": len(sig)}
 
 
-def install_cross_attention_blend(pipe, weights):  # pragma: no cover - Wave 3 hook (J)
-    """Hook point for J: per-block A(s) = (1 - w(s)) Attn(Q, K_h, V_h) + w(s) Attn(Q, K_a, V_a) per
-    latent slot. Install custom attn2 processors on ``pipe.transformer.blocks[*].attn2`` here."""
-    raise NotImplementedError("cross-attention output blending (J) is a Wave 3 extension")
+class CrossAttnBlendProcessor:
+    """J: cross-attention output blending between two text conditions, per latent slot.
+
+    The pipeline is fed ``prompt_embeds = cat([E_human, E_animal], dim=1)`` (and the negative prompt
+    duplicated the same way), so every attn2 call receives 2L text tokens. Each half is attended
+    separately with the stock processor and the outputs are mixed per video token:
+    A = (1 - w(s)) Attn(Q, K_h, V_h) + w(s) Attn(Q, K_a, V_a), s = the token's latent slot (tokens
+    are laid out slot-major, T x H' x W'). Blending after ``to_out`` equals blending before it
+    because to_out is affine and the weights sum to 1. Identical halves (the duplicated negative)
+    short-circuit to one stock call; any other text length falls through unchanged."""
+
+    def __init__(self, base, slot_weights, text_len: int):
+        self.base = base
+        self.w = torch.as_tensor(np.asarray(slot_weights, np.float32))
+        self.text_len = text_len
+        self.calls = 0
+
+    def __call__(self, attn, hidden_states, encoder_hidden_states=None, attention_mask=None, rotary_emb=None):
+        if (encoder_hidden_states is None or encoder_hidden_states.shape[1] != 2 * self.text_len
+                or getattr(attn, "add_k_proj", None) is not None):
+            return self.base(attn, hidden_states, encoder_hidden_states, attention_mask, rotary_emb)
+        e_h, e_a = encoder_hidden_states[:, :self.text_len], encoder_hidden_states[:, self.text_len:]
+        if torch.equal(e_h, e_a):
+            return self.base(attn, hidden_states, e_h, attention_mask, rotary_emb)
+        seq = hidden_states.shape[1]
+        if seq % len(self.w):
+            raise ValueError(f"{seq} video tokens do not split into {len(self.w)} latent slots")
+        w = self.w.to(hidden_states.device, torch.float32).repeat_interleave(seq // len(self.w))[None, :, None]
+        out_h = self.base(attn, hidden_states, e_h, attention_mask, rotary_emb)
+        out_a = self.base(attn, hidden_states, e_a, attention_mask, rotary_emb)
+        self.calls += 1
+        return ((1 - w) * out_h.float() + w * out_a.float()).to(out_h.dtype)
+
+
+def install_cross_attention_blend(transformer, slot_weights, text_len: int = 512) -> CrossAttnBlendProcessor:
+    """Install one shared ``CrossAttnBlendProcessor`` on every attn2 (main + VACE blocks)."""
+    blocks = list(transformer.blocks) + list(getattr(transformer, "vace_blocks", []))
+    base = blocks[0].attn2.processor
+    if base is None:
+        from diffusers.models.transformers.transformer_wan import WanAttnProcessor
+        base = WanAttnProcessor()
+    proc = CrossAttnBlendProcessor(base, slot_weights, text_len)
+    for b in blocks:
+        b.attn2.set_processor(proc)
+    return proc
