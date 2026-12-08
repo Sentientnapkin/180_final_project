@@ -13,7 +13,7 @@ from .plan import AnimalAnalysis, HumanAnalysis
 
 # bump when the instructions change in a way that makes saved plans stale
 # (v2: no clothing effects; clothes turn into fur with the skin)
-ANATOMY_VERSION = 3   # v3: transformed regions take the animal's natural fur colour
+ANATOMY_VERSION = 5   # v3: natural fur colour; v4: action-agnostic; v5: family-friendly wording
 
 
 class PartMapping(BaseModel):
@@ -25,15 +25,15 @@ class PartMapping(BaseModel):
 class Stage(BaseModel):
     percent: int = Field(description="how far human -> animal, in percent")
     description: str = Field(description="what the whole body looks like at this point, head to tail, "
-                                         "including posture, which limbs touch the ground, proportions, skin/fur coverage")
+                                         "including posture, which limbs bear weight or grip, proportions, skin/fur coverage")
 
 
 class MorphAnatomy(BaseModel):
     part_mapping: list[PartMapping]
     stages: list[Stage] = Field(description="one entry per requested percentage, in increasing order")
-    gait_handoff: str = Field(description="how the human's running stride continues into the animal's gait "
-                                          "without a pause: lean, hand plant, which limb pairs move together")
-    gait_return: str = Field(description="how the animal rises back onto two legs mid-stride")
+    gait_handoff: str = Field(description="how the human's movement cycle (stride, swing...) continues into the animal's "
+                                          "way of moving without a pause: posture, which limbs move together")
+    gait_return: str = Field(description="how the animal's movement turns back into the person's, mid-motion")
     avoid: list[str] = Field(description="anatomical mistakes to avoid")
 
     def stage(self, pct: int) -> str:
@@ -48,31 +48,37 @@ class MorphAnatomy(BaseModel):
 
 
 ANATOMY_INSTRUCTIONS = """You are a creature-effects supervisor and comparative anatomist. Plan a \
-believable on-screen physical transformation of a running person into a {species} and back.
+believable on-screen physical transformation of a person into a {species} and back, while they keep doing the action.
 
 Person: {person}. They {action}, moving {direction}. Camera: {camera}.
 Animal: {species}: {appearance}. Its gait for this action: {gait}.
 
 Requirements:
 - Map structures to their true anatomical counterparts (homologies). Every limb stays attached \
-and keeps bearing weight at every moment; no limb appears from nowhere or disappears.
-- Account for the real differences: a human is plantigrade and upright; the {species}'s posture, \
-foot posture (e.g. digitigrade: the heel lifts to become the hock and the animal stands on its \
-toes), shoulder blade position, ribcage depth, spine orientation, neck, skull and muzzle shape, \
+and keeps bearing weight or grip at every moment; no limb appears from nowhere or disappears.
+- Account for the real differences: human proportions and posture vs the {species}'s posture, \
+limb lengths (arm/leg ratio), hands and feet (e.g. digitigrade paws, or long hooked fingers \
+and grasping feet), shoulder blade position, ribcage depth, spine orientation, neck, skull and muzzle shape, \
 tail (if any, grown from the base of the spine), skin/fur/feathers.
 - Proportions change gradually and evenly; describe the body at exactly these stages: {percents} \
 percent, so an artist could draw each one and consecutive stages are small, believable steps. Every \
 region (head and face included) progresses together; mid-way it reads as one coherent hybrid \
-creature mid-stride, never a human with a complete animal head, never two overlapping bodies. Say \
-at which stage the posture goes from upright to four legs, and make that change gradual (a deepening \
-forward lean, hands reaching toward the ground).
+creature mid-stride, never a human with a complete animal head, never two overlapping bodies. If the \
+{species}'s posture for this action differs from the person's (e.g. upright to four legs), say at \
+which stage it changes and make that change gradual.
 - Clothing: no clothing effects at all. Do not tear, rip, shred, burst, stretch or drop the \
 clothes, and do not mention fabric in the stages. Treat the clothes as part of the person's \
 surface: in each region, clothes and skin together turn straight into the {species}'s own natural \
 fur (its real colour, never the clothing's colour or pattern) at the same rate as the rest of that \
 region. The transformation goes straight from person to animal.
-- The stride never stops: describe how the person's arm and leg swing hands off into the animal's \
-limb sequence (which limbs move together) and, for the return, how it rises back onto two legs.
+- The motion never stops: describe how the person's movement cycle hands off into the animal's \
+way of doing the same action (which limbs move together, what they hold or push off) and, for the \
+return, how it hands back to the person's.
+- Write it as a family-friendly creature-effects brief (the video model rejects anything that \
+reads as harmful): no gore, pain, cracking bones or distress; no medical, intimate or sexual body \
+terms (say hips and backside region, never pelvis, buttocks, groin or chest/breasts); and never \
+describe the person's skin, skin tone or ethnicity changing. Instead say the {species}'s own fur, \
+face and markings grow in over that region.
 - Be concrete and visual, not poetic. Keep each field under 90 words."""
 
 

@@ -54,34 +54,34 @@ def _phases(tl: Timeline, h: HumanAnalysis, a: AnimalAnalysis, stagger: str,
     if anat is not None:
         return [
             f"[0-{_s(tl.morph_in)}s] The person {h.action}, exactly as in the original.",
-            f"[{_s(tl.morph_in)}-{_s(tl.full_animal)}s] Without breaking stride, the body "
+            f"[{_s(tl.morph_in)}-{_s(tl.full_animal)}s] Without pausing the motion, the body "
             f"physically transforms into the {sp} from the reference images. At about a quarter "
             f"of the way: {anat.stage(25)} Halfway: {anat.stage(50)} Three quarters: "
-            f"{anat.stage(75)} Joint by joint: {anat.mapping_text()}. Stride hand-off: "
+            f"{anat.stage(75)} Joint by joint: {anat.mapping_text()}. Motion hand-off: "
             f"{anat.gait_handoff}",
             f"[{_s(tl.full_animal)}-{_s(tl.morph_out)}s] The subject is now entirely the {sp} "
             f"({a.appearance}), {h.direction_of_motion}, facing the same way and keeping the "
             f"same speed as the person, moving the way {_a(sp)} does: {a.gait}.",
             f"[{_s(tl.morph_out)}-{_s(tl.full_human)}s] Still in motion, the body transforms "
             f"back through the same stages in reverse ({anat.stage(75)} then {anat.stage(50)} "
-            f"then {anat.stage(25)}) into the same person. Rising: {anat.gait_return}",
+            f"then {anat.stage(25)}) into the same person. Hand-back: {anat.gait_return}",
             f"[{_s(tl.full_human)}-{_s(tl.duration)}s] The original person, identical in "
-            f"appearance and clothing to the start, finishes the action on two legs.",
+            f"appearance and clothing to the start, finishes the action.",
         ]
     return [
         f"[0-{_s(tl.morph_in)}s] The person {h.action}, exactly as in the original.",
-        f"[{_s(tl.morph_in)}-{_s(tl.full_animal)}s] Without breaking stride, the person "
+        f"[{_s(tl.morph_in)}-{_s(tl.full_animal)}s] Without pausing the motion, the person "
         f"smoothly morphs into the {sp} from the reference images: {stagger}. Their posture "
-        f"shifts from upright on two legs to running on all four as the motion continues.",
+        f"and movement shift to the {sp}'s way of doing the action as the motion continues.",
         f"[{_s(tl.full_animal)}-{_s(tl.morph_out)}s] The subject is now entirely the {sp} "
         f"({a.appearance}), {h.direction_of_motion}, facing the same way and keeping the "
         f"same speed as the person, moving the way {_a(sp)} does: {a.gait}.",
         f"[{_s(tl.morph_out)}-{_s(tl.full_human)}s] Still in motion, the {sp} smoothly morphs "
         f"back into the same person, reversing the transformation: the torso and legs return "
-        f"first, the front paws become hands as they rise to an upright posture, and the head "
+        f"first, the animal's forelimbs become human arms and hands as the posture returns to the person's, and the head "
         f"changes back last.",
         f"[{_s(tl.full_human)}-{_s(tl.duration)}s] The original person, identical in "
-        f"appearance and clothing to the start, finishes the action on two legs.",
+        f"appearance and clothing to the start, finishes the action.",
     ]
 
 

@@ -108,12 +108,11 @@ KEEP = ("Keep the background, horizon line, lighting direction, colour grade, ca
         "creature in the frame.")
 
 POSE = ("Image 1 is the real video frame at this moment: place the creature where the person is in "
-        "image 1, feet on the same ground line, continuing the stride phase of the person's legs "
-        "and arms (the person's forward arm becomes the forward foreleg, the forward leg the "
-        "forward hind leg). SCALE comes from image 1, not image 2: the camera may have zoomed or "
+        "image 1, touching or gripping the same things (the same ground line, or the same bar or "
+        "branch), continuing the phase of the person's movement, each limb continuing from its "
+        "human counterpart (arm to foreleg or arm, leg to hind leg). SCALE comes from image 1, not image 2: the camera may have zoomed or "
         "moved since image 2, so size the creature to match how large the person appears in "
-        "image 1 relative to the background (same height above the ground as the person's body "
-        "reaches, allowing for the lower four-legged posture).")
+        "image 1 relative to the background, allowing for any change of posture.")
 
 
 def forward_step_prompt(h: HumanAnalysis, a: AnimalAnalysis, anat: MorphAnatomy, pct: int,
@@ -123,8 +122,8 @@ def forward_step_prompt(h: HumanAnalysis, a: AnimalAnalysis, anat: MorphAnatomy,
     prev = "the person, not yet transformed" if prev_pct == 0 else f"the person {prev_pct}% transformed into {_a(a.species)}"
     if pct == 100:
         goal = (f"Finish the transformation: show the same creature as a complete {a.species} "
-                f"(coat, mane and markings as in the remaining reference images), running in a "
-                f"{a.gait}. No human feature remains.")
+                f"(coat, markings and proportions as in the remaining reference images), moving as "
+                f"{_a(a.species)} does for this action: {a.gait}. No human feature remains.")
     else:
         goal = (f"Advance it one small, even step to {pct}% transformed: {anat.stage(pct)} "
                 f"Anatomical correspondence: {anat.mapping_text()}. Avoid: {'; '.join(anat.avoid)}.")
@@ -148,14 +147,14 @@ def return_step_prompt(h: HumanAnalysis, a: AnimalAnalysis, anat: MorphAnatomy, 
     h, a = _clean(h, a)
     if pct == 100:
         return (f"Image 2 is the {a.species} a few seconds earlier. Show the same individual "
-                f"animal (identical mane, coat and markings and proportions), running in a "
-                f"{a.gait}. {POSE} {KEEP}")
+                f"animal (identical coat, markings and proportions), moving as "
+                f"{_a(a.species)} does for this action: {a.gait}. {POSE} {KEEP}")
     return (f"Image 2 shows the creature a moment ago, {prev_pct}% {a.species}. It is now "
             f"transforming back into the person ({h.subject_appearance}). Image 3 shows exactly "
             f"what this creature looked like at {pct}% during its forward transformation: match "
             f"image 3's appearance precisely (the same face, fur coverage and proportions). Stage "
             f"description: {anat.stage(pct)} It is one coherent creature, every limb attached and "
-            f"bearing weight. {CLOTHES} {POSE} {KEEP}")
+            f"bearing weight or gripping. {CLOTHES} {POSE} {KEEP}")
 
 
 def make_keyframes(client, keys: list[Keyframe], human_clip: str, animal_refs: list[str],
@@ -237,10 +236,10 @@ def segment_prompt(k0: Keyframe, k1: Keyframe, seconds: int, h: HumanAnalysis, a
     sp = a.species
     head = (f"A continuous {seconds}-second shot that starts exactly on the first image and ends "
             f"exactly on the second image. Camera: {h.camera}. The subject keeps moving "
-            f"{h.direction_of_motion} at a steady running pace the whole time and never stops "
-            f"or turns.")
+            f"{h.direction_of_motion}, doing the same action ({h.action}) at a steady pace the whole "
+            f"time, and never stops or turns.")
     if k0.percent == k1.percent == 100:
-        body = (f"The subject is the {sp} throughout ({a.appearance}), running the way "
+        body = (f"The subject is the {sp} throughout ({a.appearance}), moving the way "
                 f"{_a(sp)} does: {a.gait}. Same individual animal in both images.")
         return f"{head} {body} {STYLE}"
     back = k1.percent < k0.percent
@@ -249,9 +248,9 @@ def segment_prompt(k0: Keyframe, k1: Keyframe, seconds: int, h: HumanAnalysis, a
                if lo < s.percent < hi]
     via = f" On the way it passes through: {' Then: '.join(between)}" if between else ""
     crosses_posture = lo < 50 <= hi
-    gait = (f" Stride: {anat.gait_return if back else anat.gait_handoff}" if crosses_posture
+    gait = (f" Motion hand-off: {anat.gait_return if back else anat.gait_handoff}" if crosses_posture
             or lo == 0 or hi == 100 else "")
-    body = (f"Over the shot the body physically transforms {'back ' if back else ''}mid-stride from "
+    body = (f"Over the shot the body physically transforms {'back ' if back else ''}mid-motion from "
             f"{_state(k0, a, anat, 'first')} into {_state(k1, a, anat, 'second')}.{via} "
             f"{'In reverse, joint by joint' if back else 'Joint by joint'}: {anat.mapping_text()}."
             f"{gait}")
