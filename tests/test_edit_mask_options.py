@@ -109,5 +109,20 @@ class EditMaskOptionsTest(unittest.TestCase):
             self.assertTrue(mask[f].any())
 
 
+    def test_envelope_corridor_replaces_transition_frames(self):
+        args = make_args(corridor_mode="envelope", vae_align="snap", mid_lock=(21, 28))
+        video, mask, info = edit_mask.build_with_options(self.task, args)
+        edit_mask.check_invariants(video, mask)
+        self.assertEqual(info["corridor_mode"], "envelope")
+        self.assertEqual(info["envelope_invariants"]["max_components"], 1)
+        frames = info["envelope_frames"]
+        self.assertTrue(frames and frames[0] > 4 and frames[-1] < 45)
+        self.assertFalse(mask[:5].any() or mask[45:].any())
+        top = [np.flatnonzero((mask[f] == 255).any(axis=1)).min() for f in (8, 19)]
+        self.assertLessEqual(abs(top[0] - (180 - 20)), 16)  # runner box (+20 px padding) early
+        self.assertLessEqual(abs(top[1] - (170 - 20)), 16)  # anchor animal box near the lion phase
+        np.testing.assert_array_equal(edit_mask.build_with_options(self.task, make_args())[1], self.default_mask)
+
+
 if __name__ == "__main__":
     unittest.main()

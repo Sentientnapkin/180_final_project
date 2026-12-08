@@ -445,6 +445,20 @@ def tight_corridor(reg, dilate_px=16, shadow_px=8, sweep_px=24, free=(5, 40), ro
     return out
 
 
+def envelope_corridor(reg, args):
+    """T-v2 envelope corridor (see morph_envelope.build_envelope): runner R1 -> crouch -> placed animal
+    footprint, eased by --envelope_timing, unioned with the measured shadow, clipped to R2 U wide,
+    VAE-chunk aware; invariants asserted."""
+    from morph_envelope import build_envelope, check_envelope, roundtrip_progress
+    timing = [int(v) for v in args.envelope_timing.split(",")]
+    progress = roundtrip_progress(FRAMES, *timing)
+    allowed = reg["r2"] | reg["wide"]
+    env, info = build_envelope(reg["r1"], reg["animal_alpha"].astype(np.float32) > 0.5, progress, reg["shadow"],
+                               args.envelope_padding, args.envelope_facing, allowed=allowed)
+    check_envelope(env, progress, reg["shadow"], info["lion_boxes"], args.envelope_padding, allowed=allowed)
+    return env
+
+
 def parse_locks(spec):
     """'0-4:src,41-48:abest,21:abest_fg' -> [(first, last, mode)]; windows must snap to latent slots."""
     locks = []
@@ -559,6 +573,8 @@ def cmd_bundle(args):
         if args.corridor in ("tight", "tight_rt"):
             r2 = tight_corridor({k: z[k] for k in ("r1", "r2", "shadow", "animal_alpha")}, args.tight_dilate,
                                 roundtrip=args.corridor == "tight_rt")
+        elif args.corridor == "envelope":
+            r2 = envelope_corridor({k: z[k] for k in ("r1", "r2", "wide", "shadow", "animal_alpha")}, args)
     reg, _ = regions(task, args.animal) if args.variant == "sparse" else (None, None)
     extra = {}
     if args.variant == "transition":
@@ -607,8 +623,13 @@ def main():
     b.add_argument("--abest", help="transition: A_best render MP4 (832x480, 49 f).")
     b.add_argument("--hybrid", help="transition: hybrid anchor .npz from the hybrid subcommand.")
     b.add_argument("--prompt", choices=tuple(PROMPTS), default="forward", help="transition prompt key.")
-    b.add_argument("--corridor", choices=("r2", "tight", "tight_rt"), default="r2",
-                   help="transition/corridor generate region: audit R2 or the tight single-body corridor.")
+    b.add_argument("--corridor", choices=("r2", "tight", "tight_rt", "envelope"), default="r2",
+                   help="transition/corridor generate region: audit R2, the tight single-body corridor, or the "
+                        "T-v2 runner -> crouch -> lion envelope.")
+    b.add_argument("--envelope_timing", default="4,21,28,44",
+                   help="envelope: human_exit,animal_enter,animal_exit,human_enter frames.")
+    b.add_argument("--envelope_padding", type=int, default=20)
+    b.add_argument("--envelope_facing", choices=("left", "right"), default="right")
     b.add_argument("--tight_dilate", type=int, default=16, help="tight corridor hull dilation (px).")
     b.add_argument("--out", required=True)
     h = sub.add_parser("hybrid")

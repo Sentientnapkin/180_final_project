@@ -94,6 +94,7 @@ def options_enabled(args):
     return (
         args.vae_align != "off" or args.erode_locked_px > 0
         or args.stagger_unlock is not None or args.sparse_lock_frames is not None
+        or getattr(args, "corridor_mode", "default") == "envelope"
     )
 
 
@@ -240,6 +241,38 @@ def apply_mask_options(video, mask, task, args, rebuild, info):
     return video, mask
 
 
+def envelope_corridor(video, mask, task, parts, endpoints, mid_lock, args, info):
+    """T-v2: on transition frames (0 < progress < 1) replace the corridor by ONE interpolating
+    runner -> crouch -> lion envelope (morph_envelope.build_envelope) over the clean plate, unioned
+    with the measured shadow (--envelope_regions regions.npz ``shadow``, else task ``shadow``).
+    Timing: human exit = end of the start lock, lion = --mid_lock, human re-entry = start of the end
+    lock (crouch boxes halfway, smoothstep clock). VAE-chunk aware; invariants asserted."""
+    import numpy as np
+    from morph_envelope import build_envelope, check_envelope, roundtrip_progress
+    from morph_study_contract import GENERATE_MASK, GRAY_UINT8, PRESERVE_MASK
+
+    if "clean_plate" not in task:
+        raise ValueError("envelope corridor needs a clean plate")
+    progress = roundtrip_progress(len(video), endpoints[0][1], *mid_lock, endpoints[1][0])
+    shadow = task.get("shadow")
+    if getattr(args, "envelope_regions", None):
+        with np.load(args.envelope_regions, allow_pickle=False) as z:
+            shadow = z["shadow"].astype(bool)
+    runner = np.logical_or.reduce(list(parts.values()))
+    corridor, extra = build_envelope(runner, animal_silhouettes(task), progress, shadow,
+                                     padding=getattr(args, "envelope_padding", 20),
+                                     facing=getattr(args, "envelope_facing", "right"))
+    report = check_envelope(corridor, progress, shadow, extra["lion_boxes"], getattr(args, "envelope_padding", 20))
+    selected = (progress > 0) & (progress < 1)
+    video[selected] = task["clean_plate"][selected]
+    mask[selected] = np.where(corridor[selected], GENERATE_MASK, PRESERVE_MASK)
+    video[mask == GENERATE_MASK] = GRAY_UINT8
+    info["corridor_mode"] = "envelope"
+    info["envelope_frames"] = [int(f) for f in np.flatnonzero(selected)]
+    info["envelope_invariants"] = report
+    return video, mask
+
+
 def check_invariants(video, mask):
     """Raise AssertionError unless the bundle meets the VACE contract."""
     import numpy as np
@@ -291,6 +324,8 @@ def build_with_options(task, args):
             morph_study_bundle.ENDPOINT_LOCKS = saved
 
     video, mask = rebuild(mid_lock)
+    if getattr(args, "corridor_mode", "default") == "envelope":
+        video, mask = envelope_corridor(video, mask, task, parts, endpoints, mid_lock, args, info)
     if options_enabled(args):
         args = argparse.Namespace(**vars(args))
         args.mid_lock = mid_lock
@@ -341,6 +376,13 @@ def main():
         "--sparse_lock_frames", "--sparse-lock-frames", type=frame_list, metavar="F,F,...",
         help="Lock the anchor only on these keyframes instead of the --mid_lock block.",
     )
+    parser.add_argument("--corridor-mode", "--corridor_mode", choices=("default", "envelope"), default="default",
+                        help="envelope (T-v2): one runner -> crouch -> lion envelope + measured shadow on "
+                             "transition frames (default: %(default)s).")
+    parser.add_argument("--envelope_regions", "--envelope-regions",
+                        help="regions.npz whose 'shadow' is unioned into the envelope.")
+    parser.add_argument("--envelope_padding", "--envelope-padding", type=nonnegative_int, default=20)
+    parser.add_argument("--envelope_facing", "--envelope-facing", choices=("left", "right"), default="right")
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9_-]+", args.task):
         parser.error("invalid task ID")

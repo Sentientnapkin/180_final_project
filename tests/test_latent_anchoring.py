@@ -41,6 +41,18 @@ class SlotGridTest(unittest.TestCase):
         self.assertEqual(lat.sum(), 1.0)
         self.assertEqual(lat[2, 1, 2], 1.0)
 
+    def test_long_clip_slot_grid(self):
+        px = np.zeros((81, 16, 24), bool)
+        px[80, 9, 17] = True
+        self.assertEqual(la.latent_slots(81), 21)
+        self.assertEqual(la.slot_frames(20), [77, 78, 79, 80])
+        latent = la.latent_region(px)
+        self.assertEqual(latent.shape, (21, 2, 3))
+        self.assertEqual(latent.sum(), 1)
+        self.assertEqual(latent[20, 1, 2], 1)
+        with self.assertRaises(ValueError):
+            la.latent_region(px[:-1])
+
 
 class ScheduleTest(unittest.TestCase):
     def test_shapes_and_slot_values(self):
@@ -77,6 +89,20 @@ class ScheduleTest(unittest.TestCase):
             la.AnchorSchedule([la.AnchorTerm("H", np.ones(13), np.ones((13, 2, 2), np.float32), False),
                                la.AnchorTerm("A", np.ones(13), np.ones((13, 2, 2), np.float32), False)],
                               max_lambda=0.85)
+
+    def test_endpoints_and_region_three_are_only_anchor_regions(self):
+        for slots in (13, 21):
+            with self.subTest(slots=slots):
+                r12 = np.ones((slots, 3, 3), np.float32)
+                r12[:, 0, 0] = 0
+                schedule = la.endpoint_background_schedule(r12, max_lambda=0.8)
+                self.assertEqual(schedule.anchors, ["H"])
+                for step in (0, 32, 40):
+                    human = schedule.lambdas(step, 40)["H"]
+                    np.testing.assert_allclose(human[[0, 1, -2, -1]], 0.8)
+                    np.testing.assert_allclose(human[:, 0, 0], 0.8)
+                    np.testing.assert_array_equal(human[2:-2, 1:, :], 0)
+                    self.assertEqual(len(schedule.slot_profile(step, 40)["H"]), slots)
 
 
 class GammaTest(unittest.TestCase):
@@ -280,6 +306,39 @@ class CrossAttnBlendTest(unittest.TestCase):
         torch.testing.assert_close(passthrough, o_h)
         self.assertEqual(proc.calls, 1)
 
+    def test_j3_schedule_has_two_intermediate_peaks_and_normalized_weights(self):
+        for slots in (13, 21):
+            with self.subTest(slots=slots):
+                w = la.three_way_slot_weights(slots)
+                self.assertEqual(w.shape, (slots, 3))
+                np.testing.assert_allclose(w.sum(axis=1), 1.0, atol=1e-6)
+                np.testing.assert_allclose(w, w[::-1], atol=1e-6)
+                np.testing.assert_array_equal(w[[0, -1]], [[1, 0, 0], [1, 0, 0]])
+                np.testing.assert_array_equal(w[slots // 2], [0, 0, 1])
+                for half in (w[:slots // 2], w[slots // 2 + 1:]):
+                    self.assertGreater(np.count_nonzero(half[:, 1] > 0.1), 1)
+                    self.assertGreater(half[:, 1].max(), 0.5)
+
+    def test_j3_processor_matches_separate_attentions_and_cfg_shortcut(self):
+        from diffusers.models.transformers.transformer_wan import WanAttention, WanAttnProcessor
+        torch.manual_seed(3)
+        base = WanAttnProcessor()
+        attn = WanAttention(dim=32, heads=2, dim_head=16, cross_attention_dim_head=16, processor=base).eval()
+        slots, per_slot, text_len = 21, 2, 5
+        weights = la.three_way_slot_weights(slots)
+        proc = la.CrossAttnBlendProcessor(base, weights, text_len=text_len)
+        queries = torch.randn(1, slots * per_slot, 32)
+        prompts = [torch.randn(1, text_len, 32) for _ in range(3)]
+        with torch.no_grad():
+            mixed = proc(attn, queries, torch.cat(prompts, dim=1))
+            negative = proc(attn, queries, torch.cat([prompts[0]] * 3, dim=1))
+            reference = [base(attn, queries, prompt) for prompt in prompts]
+        token_weights = torch.tensor(weights).repeat_interleave(per_slot, dim=0)
+        expected = sum(token_weights[None, :, i, None] * value for i, value in enumerate(reference))
+        torch.testing.assert_close(mixed, expected)
+        torch.testing.assert_close(negative, reference[0])
+        self.assertEqual(proc.calls, 1)
+
 
 class TestHeroResize(unittest.TestCase):
     def test_resize_frames_keeps_kinds_and_latent_grid(self):
@@ -298,6 +357,79 @@ class TestHeroResize(unittest.TestCase):
         self.assertAlmostEqual(float(r720.mean()), float(r2.mean()), places=2)
         self.assertEqual(la.latent_region(r720).shape, (la.SLOTS, 90, 160))
         self.assertIs(resize_frames(rgb, (832, 480), "rgb"), rgb)
+
+
+class J3SpecAndOverrideTest(unittest.TestCase):
+    def test_j3_thirteen_slot_bells_follow_spec(self):
+        w = la.three_way_slot_weights(13)
+        h, m, a = w.T
+        self.assertTrue(np.all(np.diff(h[1:6]) < 0))  # w_h ramps down over slots 1-5
+        self.assertEqual(h[5], 0)
+        self.assertTrue(np.all(m[[2, 3, 4, 5, 7, 8, 9, 10]] > 0.25))  # w_m peaks 2-5 and 7-10
+        self.assertTrue(np.all(a[[5, 6, 7]] > 0.5) and np.all(a[:5] == 0))  # w_a peaks 5-7
+        self.assertTrue(np.all(np.abs(np.diff(w, axis=0)) <= 0.65))  # wide, overlapping, no hard switch
+
+    def test_j3_twenty_one_slots_are_auto_scaled(self):
+        w13, w21 = la.three_way_slot_weights(13), la.three_way_slot_weights(21)
+        np.testing.assert_allclose(w21[::5], w13[::3], atol=1e-6)  # shared positions 0, 3, 6, 9, 12
+        self.assertLess(np.abs(np.diff(w21, axis=0)).max(), np.abs(np.diff(w13, axis=0)).max())
+
+    def test_weight_override_inline_file_resample_and_validation(self):
+        import json
+        import tempfile
+        rows = [[1, 0, 0], [0.5, 0.5, 0], [0, 0, 2]]
+        w = la.load_slot_weights(json.dumps(rows), 3, 3)
+        np.testing.assert_allclose(w[2], [0, 0, 1])
+        w21 = la.load_slot_weights(json.dumps({"weights": la.three_way_slot_weights(13).tolist()}), 21, 3)
+        self.assertEqual(w21.shape, (21, 3))
+        np.testing.assert_allclose(w21.sum(1), 1, atol=1e-6)
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+            json.dump([0.0, 0.5, 1.0], fh)
+        np.testing.assert_allclose(la.load_slot_weights(fh.name, 3, 2), [[1, 0], [0.5, 0.5], [0, 1]])
+        Path(fh.name).unlink()
+        for bad in ("[[1, 0], [0, 1]]", "[[1, -1, 1], [0, 0, 1]]", "[[0, 0, 0], [1, 0, 0]]"):
+            with self.assertRaises(ValueError):
+                la.load_slot_weights(bad, 13, 3)
+
+
+class RunnerSlotGeneralizationTest(unittest.TestCase):
+    def args(self, **kw):
+        import argparse
+        base = dict(xattn_blend="j3", xattn_weights=None, schedule="p_endpoints", max_lambda=0.85, free_tail=0.0,
+                    gamma_regions="r3", free_mode="ramp", part_clocks="none")
+        base.update(kw)
+        return argparse.Namespace(**base)
+
+    def test_attention_weights_per_slot_count_and_override(self):
+        import run_vace_anchored as rv
+        for slots in (13, 21):
+            self.assertEqual(rv.attention_weights(self.args(), slots).shape, (slots, 3))
+            two = rv.attention_weights(self.args(xattn_blend="j", schedule="p_roundtrip"), slots)
+            self.assertEqual(two.shape, (slots,))
+        override = rv.attention_weights(self.args(xattn_weights="[[1,0,0],[0,1,0],[0,0,1]]"), 21)
+        np.testing.assert_allclose(override[10], [0, 1, 0], atol=1e-6)
+
+    def test_schedules_cover_21_slots(self):
+        import run_vace_anchored as rv
+        r2 = np.zeros((81, 16, 24), bool)
+        r2[:, 4:12, 8:16] = True
+        for schedule in ("p_forward", "p_roundtrip", "p_roundtrip_asym", "p_endpoints"):
+            with self.subTest(schedule=schedule):
+                sched, _ = rv.build_schedule(self.args(schedule=schedule, free_tail=0.2), None, {}, r2)
+                prof = sched.slot_profile(0, 40)
+                self.assertTrue(all(len(v) == 21 for v in prof.values()))
+        sched, _ = rv.build_schedule(self.args(), None, {}, r2)
+        lam = sched.lambdas(0, 40)["H"]
+        self.assertEqual(lam[2:-2, :, 1].max(), 0)  # subject (R1+2) cells free on transition slots
+        np.testing.assert_allclose(lam[2:-2, :, [0, 2]], 0.85)  # Region 3 anchored on every slot
+        np.testing.assert_allclose(lam[[0, 1, 19, 20]], 0.85)
+
+    def test_p_mode_bg_end_is_endpoint_schedule(self):
+        import run_vace_anchored as rv
+        args = rv.build_parser().parse_args(["--bundle", "b.npz", "--regions", "r.npz", "--gpu", "4",
+                                             "--out_mp4", "/tmp/x.mp4", "--p_mode", "bg_end"])
+        self.assertEqual(args.p_mode, "bg_end")
+        self.assertEqual(args.schedule, "p_forward")  # main() maps bg_end -> p_endpoints
 
 
 if __name__ == "__main__":

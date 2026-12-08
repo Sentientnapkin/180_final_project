@@ -66,6 +66,13 @@ def slot_frames(slot: int) -> list[int]:
     return [0] if slot == 0 else list(range(4 * slot - 3, 4 * slot + 1))
 
 
+def latent_slots(frames: int) -> int:
+    """Number of Wan latent slots for a clip with temporal stride four."""
+    if frames < 1 or (frames - 1) % 4:
+        raise ValueError(f"Wan expects 4n+1 frames, got {frames}")
+    return (frames - 1) // 4 + 1
+
+
 def gamma(step: int, num_steps: int, free_tail: float = 0.2, mode: str = "ramp") -> float:
     """Anchor gate for the sample at sigmas[step] (produced by ``step`` solver steps):
     1.0 through the first (1 - free_tail) of the steps, then ``ramp``: linear to 0.0 at the last
@@ -81,8 +88,8 @@ def gamma(step: int, num_steps: int, free_tail: float = 0.2, mode: str = "ramp")
 
 
 def shift_curve(curve: np.ndarray, offset: int) -> np.ndarray:
-    """Slot-shift a [13] clock: out[s] = curve[clip(s - offset)] (offset -1 = one slot earlier)."""
-    idx = np.clip(np.arange(SLOTS) - offset, 0, SLOTS - 1)
+    """Shift a clock with edge clamping (offset -1 is one slot earlier)."""
+    idx = np.clip(np.arange(len(curve)) - offset, 0, len(curve) - 1)
     return np.asarray(curve, np.float32)[idx]
 
 
@@ -157,20 +164,81 @@ def slot_blend_weights(h_curve: np.ndarray, a_curve: np.ndarray) -> np.ndarray:
     known = (h + a) > 0
     if not known.any():
         raise ValueError("clock has no anchored slot")
-    s = np.arange(SLOTS)
+    s = np.arange(len(h))
     share = np.where(known, a / np.where(known, h + a, 1), 0)
     return np.interp(s, s[known], share[known]).astype(np.float32)
 
 
+def _smoothstep(x):
+    x = np.clip(x, 0.0, 1.0)
+    return x * x * (3.0 - 2.0 * x)
+
+
+# J-3way bells in 13-slot units of distance from the nearest clip end (0 = slot 0 / 12, 6 = midpoint):
+# human plateau to 1 then ramps down to 0 at 5; intermediate is a compact smooth bump on (1, 6)
+# peaking around 3-4; animal rises from 4 to a plateau at 6. Normalized, 13 slots give
+# w_h ramping down over slots 1-5 (and back up 7-11), w_m peaking 2-5 and 7-10, w_a peaking 5-7.
+J3_HUMAN_RAMP = (1.0, 5.0)
+J3_MID_BUMP = (3.5, 2.5)  # center, half-width
+J3_ANIMAL_RAMP = (4.0, 6.0)
+
+
+def three_way_slot_weights(slots: int) -> np.ndarray:
+    """[slots, 3] (human, intermediate, animal) attention weights for a round trip, rows sum to 1.
+    Defined on the 13-slot (49 f) clock and sampled at ``linspace(0, 12, slots)`` so 21 slots (81 f)
+    get the same wide, smooth, overlapping bells auto-scaled to the longer clip."""
+    if slots < 5:
+        raise ValueError("three-way blending needs at least five latent slots")
+    position = np.linspace(0.0, SLOTS - 1.0, slots)
+    d = np.minimum(position, position[::-1])
+    (h0, h1), (mc, mw), (a0, a1) = J3_HUMAN_RAMP, J3_MID_BUMP, J3_ANIMAL_RAMP
+    human = 1.0 - _smoothstep((d - h0) / (h1 - h0))
+    intermediate = _smoothstep(1.0 - np.abs(d - mc) / mw)
+    animal = _smoothstep((d - a0) / (a1 - a0))
+    weights = np.stack([human, intermediate, animal], axis=1)
+    return (weights / weights.sum(axis=1, keepdims=True)).astype(np.float32)
+
+
+def load_slot_weights(spec, slots: int, conditions: int) -> np.ndarray:
+    """Attention-weight override: a JSON file path or inline JSON. Accepts a list of per-slot rows
+    ([w_h, w_a] or [w_h, w_m, w_a]), a list of scalars (2-way animal share), or {"weights": rows}.
+    Rows given for a different slot count (e.g. a 13-slot table for 21 slots) are linearly
+    resampled; rows are renormalized to sum to 1 and validated."""
+    import json
+    from pathlib import Path
+    text = str(spec).strip()
+    data = json.loads(text if text[:1] in "[{" else Path(text).read_text())
+    if isinstance(data, dict):
+        data = data["weights"]
+    w = np.asarray(data, np.float64)
+    if w.ndim == 1:
+        w = np.stack([1.0 - w, w], axis=1)
+    if w.ndim != 2 or w.shape[1] != conditions or len(w) < 2:
+        raise ValueError(f"expected rows of {conditions} weights, got shape {w.shape}")
+    if not np.isfinite(w).all() or (w < 0).any():
+        raise ValueError("weights must be finite and >= 0")
+    if len(w) != slots:
+        src = np.linspace(0.0, 1.0, len(w))
+        dst = np.linspace(0.0, 1.0, slots)
+        w = np.stack([np.interp(dst, src, w[:, i]) for i in range(conditions)], axis=1)
+    total = w.sum(axis=1, keepdims=True)
+    if (total <= 0).any():
+        raise ValueError("every slot needs a positive weight")
+    return (w / total).astype(np.float32)
+
+
 def latent_region(mask_px: np.ndarray, reduce: str = "any") -> np.ndarray:
-    """[49, H, W] bool pixel mask -> [13, H/8, W/8] float latent map ('any' or 'mean' per cell/slot)."""
+    """Pixel masks to latent maps with 'any' or 'mean' pooling per cell and slot."""
     f, h, w = mask_px.shape
-    if f != 49 or h % VAE_STRIDE or w % VAE_STRIDE:
-        raise ValueError(f"expected [49, H, W] with H, W multiples of 8, got {mask_px.shape}")
+    slots = latent_slots(f)
+    if h % VAE_STRIDE or w % VAE_STRIDE:
+        raise ValueError(f"expected H, W multiples of 8, got {mask_px.shape}")
+    if reduce not in ("any", "mean"):
+        raise ValueError(f"unknown latent reduction: {reduce}")
     cells = mask_px.reshape(f, h // VAE_STRIDE, VAE_STRIDE, w // VAE_STRIDE, VAE_STRIDE).astype(np.float32)
     cells = cells.max(axis=(2, 4)) if reduce == "any" else cells.mean(axis=(2, 4))
     out = np.stack([cells[slot_frames(s)].max(0) if reduce == "any" else cells[slot_frames(s)].mean(0)
-                    for s in range(SLOTS)])
+                    for s in range(slots)])
     return out.astype(np.float32)
 
 
@@ -193,9 +261,12 @@ class AnchorSchedule:
     _gated: dict = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self):
+        if not self.terms:
+            raise ValueError("at least one latent anchor term is required")
         scale = self.max_lambda / SPEC_MAX
+        shape = self.terms[0].region.shape
         for t in self.terms:
-            if t.curve.shape != (SLOTS,) or t.region.ndim != 3 or t.region.shape[0] != SLOTS:
+            if t.region.ndim != 3 or t.region.shape != shape or t.curve.shape != shape[:1]:
                 raise ValueError(f"term {t.name}: curve {t.curve.shape}, region {t.region.shape}")
             m = scale * t.curve[:, None, None] * t.region
             bucket = self._gated if t.gated else self._static
@@ -217,7 +288,7 @@ class AnchorSchedule:
 
     def slot_profile(self, step: int = 0, num_steps: int = 1) -> dict[str, list[float]]:
         """Max lambda per slot (diagnostics / plotting)."""
-        return {k: [round(float(v[s].max()), 4) for s in range(SLOTS)]
+        return {k: [round(float(slot.max()), 4) for slot in v]
                 for k, v in self.lambdas(step, num_steps).items()}
 
 
@@ -237,6 +308,21 @@ def prototype_p_forward(r12: np.ndarray, max_lambda: float = SPEC_MAX, free_tail
     ], max_lambda=max_lambda, free_tail=free_tail)
 
 
+def endpoint_background_schedule(r12: np.ndarray, max_lambda: float = SPEC_MAX,
+                                 free_tail: float = 0.0, gamma_regions: str = "r3",
+                                 free_mode: str = "ramp") -> AnchorSchedule:
+    """Anchor human endpoints and immutable background, leaving other subject cells free."""
+    r12 = np.asarray(r12, np.float32)
+    if r12.ndim != 3 or len(r12) < 5 or not np.all((r12 >= 0.0) & (r12 <= 1.0)):
+        raise ValueError("expected at least five R1+2 slots with values in [0, 1]")
+    endpoints = np.zeros(len(r12), np.float32)
+    endpoints[:2] = endpoints[-2:] = SPEC_MAX
+    return AnchorSchedule([
+        AnchorTerm("H", SPEC_MAX - endpoints, 1.0 - r12, True, "r3_bg"),
+        AnchorTerm("H", endpoints, np.ones_like(r12), gamma_regions == "all", "endpoint_human"),
+    ], max_lambda=max_lambda, free_tail=free_tail, free_mode=free_mode)
+
+
 def clock_schedule(r12: np.ndarray, h_curve: np.ndarray, a_curve: np.ndarray,
                    h_parts: dict[str, np.ndarray] | None = None, a_parts: dict[str, np.ndarray] | None = None,
                    offsets: dict[str, int] | None = None, max_lambda: float = SPEC_MAX, free_tail: float = 0.2,
@@ -246,7 +332,7 @@ def clock_schedule(r12: np.ndarray, h_curve: np.ndarray, a_curve: np.ndarray,
     ``offsets[part]``; the remainder of R1+2 follows the unshifted clock. No parts == plain P."""
     r12 = r12.astype(np.float32)
     gate_subject = gamma_regions == "all"
-    terms = [AnchorTerm("H", P_R3_H.copy(), 1.0 - r12, True, "r3_bg")]
+    terms = [AnchorTerm("H", np.full(len(r12), SPEC_MAX), 1.0 - r12, True, "r3_bg")]
     offsets = offsets or {}
     for anchor, curve, parts in (("H", h_curve, h_parts), ("A", a_curve, a_parts)):
         w = part_weights(parts) if parts else {}
@@ -346,37 +432,56 @@ def verify_flow_parameterization(scheduler) -> dict:
 
 
 class CrossAttnBlendProcessor:
-    """J: cross-attention output blending between two text conditions, per latent slot.
+    """Blend separate text attention outputs at each slot-major video token.
 
-    The pipeline is fed ``prompt_embeds = cat([E_human, E_animal], dim=1)`` (and the negative prompt
-    duplicated the same way), so every attn2 call receives 2L text tokens. Each half is attended
-    separately with the stock processor and the outputs are mixed per video token:
-    A = (1 - w(s)) Attn(Q, K_h, V_h) + w(s) Attn(Q, K_a, V_a), s = the token's latent slot (tokens
-    are laid out slot-major, T x H' x W'). Blending after ``to_out`` equals blending before it
-    because to_out is affine and the weights sum to 1. Identical halves (the duplicated negative)
-    short-circuit to one stock call; any other text length falls through unchanged."""
+    Pipeline prompt embeddings concatenate equal-length text conditions. Blending after
+    the affine output projection is equivalent because the weights form a partition.
+    Duplicated negative conditions use one stock attention call.
+    """
 
     def __init__(self, base, slot_weights, text_len: int):
         self.base = base
-        self.w = torch.as_tensor(np.asarray(slot_weights, np.float32))
+        weights = np.asarray(slot_weights, np.float32)
+        if weights.ndim == 1:
+            weights = np.stack([1.0 - weights, weights], axis=1)
+        if (weights.ndim != 2 or weights.shape[0] < 1 or weights.shape[1] not in (2, 3)
+                or not np.all((weights >= 0.0) & (weights <= 1.0))
+                or not np.allclose(weights.sum(axis=1), 1.0, atol=1e-6, rtol=0)):
+            raise ValueError("expected a per-slot partition of two or three attention weights")
+        self.weights = torch.as_tensor(weights)
+        self.conditions = weights.shape[1]
+        self._token_weights = None
         self.text_len = text_len
         self.calls = 0
 
     def __call__(self, attn, hidden_states, encoder_hidden_states=None, attention_mask=None, rotary_emb=None):
-        if (encoder_hidden_states is None or encoder_hidden_states.shape[1] != 2 * self.text_len
+        if (encoder_hidden_states is None or encoder_hidden_states.shape[1] != self.conditions * self.text_len
                 or getattr(attn, "add_k_proj", None) is not None):
             return self.base(attn, hidden_states, encoder_hidden_states, attention_mask, rotary_emb)
-        e_h, e_a = encoder_hidden_states[:, :self.text_len], encoder_hidden_states[:, self.text_len:]
-        if torch.equal(e_h, e_a):
-            return self.base(attn, hidden_states, e_h, attention_mask, rotary_emb)
+        embeddings = encoder_hidden_states.split(self.text_len, dim=1)
+        shared_mask = attention_mask is None or attention_mask.shape[-1] != encoder_hidden_states.shape[1]
+        if shared_mask and all(torch.equal(embeddings[0], e) for e in embeddings[1:]):
+            return self.base(attn, hidden_states, embeddings[0], attention_mask, rotary_emb)
+        masks = ((attention_mask,) * self.conditions if shared_mask
+                 else attention_mask.split(self.text_len, dim=-1))
         seq = hidden_states.shape[1]
-        if seq % len(self.w):
-            raise ValueError(f"{seq} video tokens do not split into {len(self.w)} latent slots")
-        w = self.w.to(hidden_states.device, torch.float32).repeat_interleave(seq // len(self.w))[None, :, None]
-        out_h = self.base(attn, hidden_states, e_h, attention_mask, rotary_emb)
-        out_a = self.base(attn, hidden_states, e_a, attention_mask, rotary_emb)
+        slots = len(self.weights)
+        if seq % slots:
+            raise ValueError(f"{seq} video tokens do not split into {slots} latent slots")
+        weights = self._token_weights
+        if weights is None or weights.device != hidden_states.device or len(weights) != seq:
+            weights = self.weights.to(hidden_states.device).repeat_interleave(seq // slots, dim=0)
+            self._token_weights = weights
+        blended = None
+        for i, (embedding, mask) in enumerate(zip(embeddings, masks)):
+            output = self.base(attn, hidden_states, embedding, mask, rotary_emb)
+            weighted = weights[None, :, i, None] * output.float()
+            if blended is None:
+                blended = weighted
+            else:
+                blended.add_(weighted)
         self.calls += 1
-        return ((1 - w) * out_h.float() + w * out_a.float()).to(out_h.dtype)
+        return blended.to(output.dtype)
 
 
 def install_cross_attention_blend(transformer, slot_weights, text_len: int = 512) -> CrossAttnBlendProcessor:
