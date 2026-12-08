@@ -454,10 +454,10 @@ class CrossAttnBlendProcessor:
         weights = np.asarray(slot_weights, np.float32)
         if weights.ndim == 1:
             weights = np.stack([1.0 - weights, weights], axis=1)
-        if (weights.ndim != 2 or weights.shape[0] < 1 or weights.shape[1] not in (2, 3)
+        if (weights.ndim != 2 or weights.shape[0] < 1 or weights.shape[1] not in (2, 3, 4)
                 or not np.all((weights >= 0.0) & (weights <= 1.0))
                 or not np.allclose(weights.sum(axis=1), 1.0, atol=1e-6, rtol=0)):
-            raise ValueError("expected a per-slot partition of two or three attention weights")
+            raise ValueError("expected a per-slot partition of two to four attention weights")
         self.weights = torch.as_tensor(weights)
         self.conditions = weights.shape[1]
         self._token_weights = None

@@ -66,6 +66,15 @@ PROMPTS = {
         "fading from his back, hind legs pushing off the sand, moving to the right. One head, one torso, a "
         "single body only. "),
 }
+# k4 alternative (--k4-style halfface): return keyframe whose head is already half human, with sneakers, so the
+# return does not have to shrink a full lion head + mane in ~6 frames (read as long red hair around f38-40).
+K4_HALFFACE = ("Inside the masked area add exactly one creature caught halfway through transforming from a lion back "
+               "into a running man in a dark blue hoodie and black shorts, upright running stride, side view, facing and "
+               "moving to the right. The whole head is visible: a half-human, half-lion face in profile, a human face "
+               "with a lion's broad muzzle and nose, tawny fur over the cheeks and brow, and a short close-cropped tawny "
+               "ruff at the neck; the hood is down; no long mane and no long hair. His hands are still thick and furred. "
+               "Human legs in black running sneakers mid-stride on the wet sand. One head, one torso, a single body only. ")
+K4_HALFFACE_TOP_PAD = 40  # the mix-box top sits below the runner's head at f37; pad so the head is generated
 NEGATIVE = ("two bodies, second person, man riding a lion, rider, person next to an animal, duplicate subject, "
             "extra limbs, extra heads, cartoon, painting, deformed anatomy, changed background, cropped, blurry")
 
@@ -191,7 +200,9 @@ def cmd_gen(args):
     strengths = [float(x) for x in args.strengths.split(",")]
     for k in keys:
         f = idx[k]
-        m = subject_mask(k, r1[f], lion[f], r2[f], args.mix, args.top_pad)
+        prompt_k = K4_HALFFACE if (k == 4 and args.k4_style == "halfface") else prompts[k]
+        top_pad = args.top_pad or (K4_HALFFACE_TOP_PAD if prompt_k is K4_HALFFACE else 0)
+        m = subject_mask(k, r1[f], lion[f], r2[f], args.mix, top_pad)
         show = src[f].copy()
         show[m & ~cv2.erode(m.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)] = (0, 255, 0)
         tiles = [label(show, f"source f{f} + mask")]
@@ -199,7 +210,7 @@ def cmd_gen(args):
         soft = cv2.GaussianBlur(m.astype(np.float32), (0, 0), 3)[..., None]
         for seed in seeds:
             for st in strengths:
-                text = (prompts[k] + keep).replace("{DIR}", "RIGHT" if args.mirror else "LEFT") \
+                text = (prompt_k + keep).replace("{DIR}", "RIGHT" if args.mirror else "LEFT") \
                     .replace("{dir}", "right" if args.mirror else "left")
                 base = src[f] if args.base == "source" else plate[f]
                 if args.mirror:
@@ -260,6 +271,8 @@ def main():
                                     help="edit image: clean plate (default) or the source frame (keeps runner facing)")
     sub.choices["gen"].add_argument("--mirror", action="store_true",
                                     help="edit the mirrored plate/mask and mirror back (left-facing subjects)")
+    sub.choices["gen"].add_argument("--k4-style", choices=("return", "halfface"), default="return",
+                                    help="halfface: k4 with a half-human face, short ruff and sneakers (K4_HALFFACE)")
     sub.choices["gen"].add_argument("--tag", default="", help="suffix for candidate names / sheets")
     sub.choices["select"].add_argument("--pick", required=True)
     args = ap.parse_args()

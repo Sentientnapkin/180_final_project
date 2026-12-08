@@ -80,6 +80,10 @@ def build_parser():
     p.add_argument("--prompt_h", help="J: human text condition.")
     p.add_argument("--prompt_m", help="J3: single-body anatomical intermediate text condition.")
     p.add_argument("--prompt_a", help="J: animal text condition.")
+    p.add_argument("--prompt_m_return", help="J3: separate intermediate condition for the return window: the w_m "
+                   "share of slots >= --m_return_from_slot goes to this prompt (4th condition).")
+    p.add_argument("--m_return_from_slot", type=int, default=9,
+                   help="First latent slot of the return window for --prompt_m_return (49 f: 9 = f33).")
     p.add_argument("--xattn_weights", help="J/J3 per-slot weight override: JSON file or inline JSON rows "
                    "([w_h, w_a] / [w_h, w_m, w_a]); other slot counts are resampled, rows renormalized.")
     p.add_argument("--prompt_override", help="Use this prompt instead of the bundle's (e.g. M choreography).")
@@ -96,7 +100,9 @@ def anchoring_settings(args):
             "prompt_h": args.prompt_h, "prompt_a": args.prompt_a, "prompt_m": args.prompt_m,
             "prompt_override": args.prompt_override, "num_frames": args.num_frames,
             "p_mode": args.p_mode, "xattn_weights": args.xattn_weights,
-            "endpoint_weights": getattr(args, "endpoint_weights", None)}
+            "endpoint_weights": getattr(args, "endpoint_weights", None),
+            "prompt_m_return": getattr(args, "prompt_m_return", None),
+            "m_return_from_slot": getattr(args, "m_return_from_slot", None)}
 
 
 def build_schedule(args, anchor_a_frames, task, r2):
@@ -297,6 +303,27 @@ def encode_clip(pipe, frames, device):
 
 def attention_weights(args, slots):
     import numpy as np
+
+    w = _attention_weights(args, slots)
+    if args.xattn_blend == "j3" and getattr(args, "prompt_m_return", None):
+        w = split_return_intermediate(w, args.m_return_from_slot)
+    return w
+
+
+def split_return_intermediate(w, from_slot):
+    """[h, m, a] rows -> [h, m_out, a, m_ret]: the w_m share of slots >= from_slot moves to column 3."""
+    import numpy as np
+
+    w = np.asarray(w, np.float32)
+    ret = np.arange(len(w)) >= from_slot
+    out = np.concatenate([w, np.zeros((len(w), 1), np.float32)], 1)
+    out[ret, 3] = out[ret, 1]
+    out[ret, 1] = 0.0
+    return out
+
+
+def _attention_weights(args, slots):
+    import numpy as np
     import latent_anchoring as la
 
     if args.xattn_weights:
@@ -374,6 +401,8 @@ def render(args, output):
         prompts = {"human": args.prompt_h, "animal": args.prompt_a}
         if args.xattn_blend == "j3":
             prompts = {"human": args.prompt_h, "intermediate": args.prompt_m, "animal": args.prompt_a}
+            if getattr(args, "prompt_m_return", None):
+                prompts["intermediate_return"] = args.prompt_m_return
         with torch.no_grad():
             e_h, e_n = pipe.encode_prompt(args.prompt_h, args.negative_prompt or "", do_classifier_free_guidance=True,
                                           max_sequence_length=512, device=device)

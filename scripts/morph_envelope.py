@@ -415,6 +415,8 @@ def main(argv=None):
     p.add_argument("--prompt", help="Bundle prompt (default: build_beach_bundle roundtrip_single).")
     p.add_argument("--key-erode", default="7", help="Square erosion (px) of the k1..k4 locks: one size, or one per "
                    "interior key, e.g. 27,7,7,27 (= k1/k4 eroded ~10 px further inward); 0 = no lock for that key.")
+    p.add_argument("--k1-erode-px", type=int, help="Override the k1 lock erosion only (px), e.g. 12; the other "
+                   "interior keys keep --key-erode.")
     p.add_argument("--key-top", help="Per interior key: lock only the top fraction of the subject's rows, "
                    "e.g. 1,1,1,0.55 (k4 legs stay generated).")
     args = p.parse_args(argv)
@@ -444,6 +446,9 @@ def main(argv=None):
     keys = [_read_rgb(k, task["source"].shape[1:]) for k in args.keyframes] if args.keyframes else None
     key_frames = args.key_frames or default_key_frames(n)
     erode = [int(v) for v in args.key_erode.split(",")]
+    if args.k1_erode_px is not None:
+        erode = (erode * 4)[:4] if len(erode) == 1 else erode
+        erode[0] = args.k1_erode_px
     video, mask, env, report = build_bundle(task, regions, progress, keys, key_frames, lion, args.facing,
                                             args.padding, args.lean, erode if len(erode) > 1 else erode[0],
                                             key_top=[float(v) for v in args.key_top.split(",")] if args.key_top else None)
@@ -456,7 +461,7 @@ def main(argv=None):
                      "organic transition, bright golden rim light, natural motion blur")}
     write_bundle(args.out / "bundle.npz", video, mask, "wave3_5-envelope", args.prompt or direction(PROMPTS["roundtrip_single"]))
     write_npz(args.out / "regions.npz", **{**regions, "corridor": env})
-    settings = {"frames": n, "timing": timing, "key_frames": key_frames, "key_erode": args.key_erode, "key_top": args.key_top, "facing": args.facing,
+    settings = {"frames": n, "timing": timing, "key_frames": key_frames, "key_erode": args.key_erode, "k1_erode_px": args.k1_erode_px, "key_top": args.key_top, "facing": args.facing,
                 "padding": args.padding, "lean": args.lean, "keyframes": [str(k) for k in args.keyframes or []],
                 "progress": np.round(progress, 4).tolist(), "prompts": prompts, "invariants": report,
                 "envelope_params": np.round(boxes["params"], 1).tolist(),
