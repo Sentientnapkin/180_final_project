@@ -2,7 +2,8 @@
 """Frame-count-generic free VACE render on a clean plate (Wave 3.5 A_best_v2 / Wan2.2 smoke test).
 
 Builds the conditioning on the fly: clean plate from --task, region --region of --regions set to
-generate (mask 255, RGB 128), everything else preserved. Works for any 4k+1 frame count (49 / 81).
+generate (mask 255, RGB 128), everything else preserved; or --bundle renders a prepared VACE
+bundle.npz (e.g. a morph_envelope.py corridor bundle) unchanged with a single prompt. Works for any 4k+1 frame count (49 / 81).
 --model selects a diffusers WanVACEPipeline repo id or local path (Wan2.1-VACE-14B by default, or a
 Wan2.2-VACE-Fun-A14B diffusers snapshot with transformer_2 + boundary_ratio). BF16 transformer(s),
 FP32 VAE, no TeaCache. Writes <out>.mp4, <out>.json (settings, seconds, peak VRAM).
@@ -24,12 +25,14 @@ PROMPT = ("A photorealistic adult male lion with a tan coat and dark mane runs t
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--task", required=True)
-    ap.add_argument("--regions", required=True)
+    ap.add_argument("--task", help="task.npz with clean_plate (free render; not needed with --bundle)")
+    ap.add_argument("--regions", help="regions.npz (free render; not needed with --bundle)")
+    ap.add_argument("--bundle", help="VACE bundle.npz (video, mask, metadata): render it as-is instead of a "
+                    "free clean-plate region; --prompt defaults to the bundle's metadata prompt")
     ap.add_argument("--region", default="wide", help="regions.npz key to generate (r2 | wide)")
     ap.add_argument("--model", default="Wan-AI/Wan2.1-VACE-14B-diffusers")
     ap.add_argument("--reference_image")
-    ap.add_argument("--prompt", default=PROMPT)
+    ap.add_argument("--prompt")
     ap.add_argument("--negative_prompt", default=NEGATIVE)
     ap.add_argument("--steps", type=int, default=40)
     ap.add_argument("--cfg", type=float, default=5.5)
@@ -44,18 +47,32 @@ def main():
     from diffusers.utils import export_to_video
     from PIL import Image
 
-    with np.load(args.task, allow_pickle=False) as t:
-        plate = t["clean_plate"]
-    with np.load(args.regions, allow_pickle=False) as r:
-        gen = r[args.region].astype(bool)
-    n = args.frames or len(plate)
-    if (n - 1) % 4 or n > len(plate):
+    if args.bundle:
+        with np.load(args.bundle, allow_pickle=False) as b:
+            video, mask = b["video"], b["mask"]
+            meta = json.loads(str(b["metadata"]))
+        if args.prompt is None:
+            args.prompt = meta["prompt"]
+        gen = mask > 127
+        if not np.isin(mask, (0, 255)).all() or not (video[gen] == 128).all():
+            raise SystemExit("bundle mask must be 0/255 with RGB 128 under 255")
+    else:
+        if not (args.task and args.regions):
+            raise SystemExit("--task and --regions are required without --bundle")
+        with np.load(args.task, allow_pickle=False) as t:
+            video = t["clean_plate"]
+        with np.load(args.regions, allow_pickle=False) as r:
+            gen = r[args.region].astype(bool)
+        video = video.copy()
+        video[gen] = 128
+        mask = np.where(gen, 255, 0).astype(np.uint8)
+    if args.prompt is None:
+        args.prompt = PROMPT
+    n = args.frames or len(video)
+    if (n - 1) % 4 or n > len(video):
         raise SystemExit(f"bad frame count {n}")
-    plate, gen = plate[:n], gen[:n]
-    video = plate.copy()
-    video[gen] = 128
-    mask = np.where(gen, 255, 0).astype(np.uint8)
-    h, w = plate.shape[1:3]
+    video, gen, mask = video[:n], gen[:n], mask[:n]
+    h, w = video.shape[1:3]
     settings = {k: v for k, v in vars(args).items()}
     settings.update(num_frames=n, width=w, height=h, teacache=False, vae="fp32", dit="bf16",
                     generate_pct=round(100 * float(gen.mean()), 2))
