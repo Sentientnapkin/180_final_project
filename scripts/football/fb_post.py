@@ -89,6 +89,9 @@ def main():
     fin = np.clip(wgt * src + (1 - wgt) * raw, 0, 255).round().astype(np.uint8)
     lock = [int(x) for x in s["key_frames"].split(",")[-1].split("-")]
     lock = list(range(lock[0], lock[-1] + 1))
+    rev = bool(s.get("reverse"))
+    if rev:  # human -> animal: the real frames are locked at the START
+        lock = sorted(n - 1 - f for f in lock)
     fin[lock] = src[lock]
     write(a.run / "final.mp4", fin)
     write(a.run / "final_halfspeed.mp4", fin, 8)
@@ -98,7 +101,8 @@ def main():
     m = corridor[:-1] | corridor[1:]
     dc = [float(np.abs(fin[i + 1].astype(np.int16) - fin[i].astype(np.int16))[m[i]].mean()) for i in range(n - 1)]
     rep = {"lock_frames": lock, "payoff_exact": bool(np.array_equal(fin[lock], src[lock])),
-           "seam_corridor_absdiff": {f"{lock[0] - 1}->{lock[0]}": round(dc[lock[0] - 1], 2),
+           "seam_corridor_absdiff": {(f"{lock[-1]}->{lock[-1] + 1}" if rev else f"{lock[0] - 1}->{lock[0]}"):
+                                     round(dc[lock[-1]] if rev else dc[lock[0] - 1], 2),
                                      "median_other": round(float(np.median(dc)), 2), "max": round(max(dc), 2),
                                      "argmax": int(np.argmax(dc))},
            "frame_absdiff_max": round(float(d.max()), 2)}
@@ -111,10 +115,14 @@ def main():
         tl = s["timing"].split(",")
         if s.get("twoway"):  # human_exit, animal_enter, animal_exit, human_enter
             tl = [tl[1], tl[2]]
+        ae, he = int(tl[0]), int(tl[1])
+        win, awin = f"{max(0, ae - 4)}:{min(he + 8, n - 1)}", f"0:{ae}"
+        if rev:
+            win, awin = f"{max(0, n - 1 - he - 8)}:{n - 1 - ae + 4}", f"{n - 1 - ae}:{n - 1}"
         cmd = [sys.executable, str(HERE.parent / "true_morph_gate.py"), "review", "--task", str(RENDERS / a.shot / "assets/task.npz"),
                "--regions", str(a.bundle / "regions.npz"), "--out", str(a.run / "review"), "--animal", animal,
-               "--windows", *(["0:" + tl[0], f"{tl[1]}:{lock[0]}"] if s.get("twoway") else [f"{max(0, int(tl[0]) - 4)}:{lock[0]}"]),
-               "--animal-window", f"{tl[0]}:{tl[1]}" if s.get("twoway") else f"0:{tl[0]}",
+               "--windows", *(["0:" + tl[0], f"{tl[1]}:{lock[0]}"] if s.get("twoway") else [win]),
+               "--animal-window", f"{tl[0]}:{tl[1]}" if s.get("twoway") else awin,
                f"{label}={a.run / 'out.mp4'}"]
         with open(a.run / "review.log", "w") as log:
             rc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT).returncode

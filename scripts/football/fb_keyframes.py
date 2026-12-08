@@ -40,6 +40,12 @@ def load(shot):
     return src, plate, r1, r2, fp
 
 
+def frame_of(s, k, n):
+    """Key k's real frame: idx is in one-way role time; reverse (human -> animal) shots mirror it."""
+    f = s["idx"][k]
+    return n - 1 - f if s.get("reverse") else f
+
+
 def cmd_gen(a):
     s = SHOTS[a.shot]
     src, plate, r1, r2, fp = load(a.shot)
@@ -47,7 +53,7 @@ def cmd_gen(a):
     (out / "candidates").mkdir(parents=True, exist_ok=True)
     pipe, snap = bkq.pipeline()
     for k in [int(x) for x in a.keys.split(",")]:
-        f = s["idx"][k]
+        f = frame_of(s, k, len(src))
         mix, pad = (MIX_RT, TOP_PAD_RT) if s.get("twoway") else (MIX, TOP_PAD)
         m = bkq.subject_mask(1, r1[f], fp[f], r2[f], mix[k], pad[k])
         show = src[f].copy()
@@ -89,10 +95,10 @@ def cmd_select(a):
     pick = dict(p.split(":") for p in a.pick.split(","))
     for k, tag in pick.items():
         shutil.copy(out / "candidates" / f"k{k}_{tag}.png", out / f"k{k}.png")
-    Image.fromarray(src[s["idx"][5]]).save(out / "k5.png")
+    Image.fromarray(src[frame_of(s, 5, len(src))]).save(out / "k5.png")
     if s.get("twoway"):
         Image.fromarray(src[s["idx"][0]]).save(out / "k0.png")
-    tiles = [bkq.label(np.asarray(Image.open(out / f"k{i}.png").convert("RGB")), f"k{i} f{s['idx'][i]}") for i in range(6)]
+    tiles = [bkq.label(np.asarray(Image.open(out / f"k{i}.png").convert("RGB")), f"k{i} f{frame_of(s, i, len(src))}") for i in range(6)]
     sheet = np.concatenate([np.concatenate(tiles[:3], 1), np.concatenate(tiles[3:], 1)], 0)
     cv2.imwrite(str(out / "keyframes_sheet.jpg"), cv2.cvtColor(sheet, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 90])
     (out / "keyframes.json").write_text(json.dumps({"shot": a.shot, "frames": list(s["idx"]), "picked": pick}, indent=1))

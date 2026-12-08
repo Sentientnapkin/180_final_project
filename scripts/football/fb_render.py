@@ -29,14 +29,64 @@ sys.path.insert(0, str(HERE.parent / "speed"))
 from fb_shots import ENDPOINT_ONEWAY, ENDPOINT_RT81, J3_ONEWAY, J3_RT81, RENDERS, SHOTS, video_prompts  # noqa: E402
 
 
+def lion_env_mask(regions_path, out, runner_px=15):
+    """--lion-mask for the envelope: mascot footprint UNION the dilated runner silhouette, so the envelope covers the
+    whole real player during the animal phase (else bg_end anchoring keeps his jersey / helmet on the animal)."""
+    import cv2
+    import numpy as np
+    with np.load(regions_path) as r:
+        fp, run = r["animal_alpha"] > 0.5, r["r1"].astype(bool)
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * runner_px + 1,) * 2)
+    m = fp | np.stack([cv2.dilate(x.astype(np.uint8), k).astype(bool) for x in run])
+    np.savez_compressed(out, m=m.astype(np.float32))
+    return f"{out}:m"
+
+
+def reversed_inputs(d, out):
+    """Time-reversed copies of the shot's task / regions (for HUMAN -> ANIMAL shots built as one-way)."""
+    import numpy as np
+    paths = {}
+    for name in ("task", "regions"):
+        with np.load(d / f"assets/{name}.npz") as z:
+            n = len(z["source"]) if name == "task" else None
+            arrs = {k: z[k] for k in z.files}
+        n = n or max(len(v) for v in arrs.values() if v.ndim >= 3)
+        arrs = {k: (v[::-1].copy() if v.ndim >= 3 and len(v) == n else v) for k, v in arrs.items()}
+        paths[name] = out / f"rev_{name}.npz"
+        np.savez_compressed(paths[name], **arrs)
+    return paths["task"], paths["regions"]
+
+
+def flip_bundle(out):
+    import numpy as np
+    from morph_study_bundle import write_npz
+    with np.load(out / "bundle.npz") as b:
+        bd = {k: b[k] for k in b.files}
+    n = len(bd["video"])
+    for k in ("video", "mask"):
+        bd[k] = bd[k][::-1].copy()
+    write_npz(out / "bundle.npz", **bd)
+    with np.load(out / "regions.npz") as r:
+        rd = {k: (r[k][::-1].copy() if r[k].ndim >= 3 and len(r[k]) == n else r[k]) for k in r.files}
+    write_npz(out / "regions.npz", **rd)
+    for f in ("rev_task.npz", "rev_regions.npz", "lion_env.npz"):
+        (out / f).unlink(missing_ok=True)
+
+
 def cmd_bundle(a):
     import morph_envelope
     s = SHOTS[a.shot]
     d = RENDERS / a.shot
     out = d / "bundles" / a.name
+    out.mkdir(parents=True, exist_ok=True)
     kf = d / "keyframes"
-    argv = ["--task", str(d / "assets/task.npz"), "--regions", str(d / "assets/regions.npz"), "--out", str(out),
-            "--lion-mask", f"{d / 'assets/regions.npz'}:animal_alpha", "--timing", a.timing or s["timing"],
+    task, regions = d / "assets/task.npz", d / "assets/regions.npz"
+    if s.get("reverse"):
+        task, regions = reversed_inputs(d, out)
+    lion = (lion_env_mask(regions, out / "lion_env.npz") if s.get("oneway81") and not a.footprint_only
+            else f"{regions}:animal_alpha")
+    argv = ["--task", str(task), "--regions", str(regions), "--out", str(out),
+            "--lion-mask", lion, "--timing", a.timing or s["timing"],
             "--key-frames", a.key_frames or s["key_frames"], "--keyframes", *[str(kf / f"k{i}.png") for i in range(6)],
             "--facing", s["facing"], "--key-erode", a.key_erode]
     if not s.get("twoway"):
@@ -47,22 +97,29 @@ def cmd_bundle(a):
     if key_top:
         argv += ["--key-top", key_top]
     rc = morph_envelope.main(argv)
-    (out / "fb_bundle_cmd.json").write_text(json.dumps({"argv": argv}, indent=1))
+    if s.get("reverse"):
+        flip_bundle(out)
+    (out / "fb_bundle_cmd.json").write_text(json.dumps({"argv": argv, "reverse": bool(s.get("reverse"))}, indent=1))
     return rc
 
 
 def shot_argv(shot, bundle, seed, steps, cs=0.85, weights=None):
     h, m, an, neg = video_prompts(shot)
-    rt = SHOTS[shot].get("twoway")
+    s = SHOTS[shot]
+    rt = s.get("twoway")
     wfile = Path(bundle) / ("j3_rt81.json" if rt else "j3_oneway.json")
+    w = weights or s.get("j3") or (J3_RT81 if rt else J3_ONEWAY)
+    endpoint = s.get("endpoint") or (ENDPOINT_RT81 if rt else ENDPOINT_ONEWAY)
+    if s.get("reverse"):  # HUMAN -> ANIMAL: the one-way schedules run backwards in time
+        w, endpoint = w[::-1], ",".join(endpoint.split(",")[::-1])
     if not wfile.exists() or weights:
-        wfile.write_text(json.dumps({"weights": weights or (SHOTS[shot].get("j3", J3_RT81) if rt else J3_ONEWAY)}))
+        wfile.write_text(json.dumps({"weights": w}))
     return ["--bundle", f"{bundle}/bundle.npz", "--regions", f"{bundle}/regions.npz",
             "--task", str(RENDERS / shot / "assets/task.npz"), "--p_mode", "bg_end", "--xattn_blend", "j3",
             "--prompt_h", h, "--prompt_m", m, "--prompt_a", an, "--xattn_weights", str(wfile),
             "--animal_facing", SHOTS[shot]["facing"], "--conditioning-scale", str(cs), "--gpu", "0",
             "--width", "832", "--height", "480", "--steps", str(steps), "--no-teacache", "--cfg", "5.5",
-            "--seed", str(seed), "--negative-prompt", neg, "--endpoint_weights", ENDPOINT_RT81 if rt else ENDPOINT_ONEWAY,
+            "--seed", str(seed), "--negative-prompt", neg, "--endpoint_weights", endpoint,
             "--out_mp4", "/dev/null"]
 
 
@@ -104,6 +161,7 @@ def main():
     b.add_argument("--timing")
     b.add_argument("--key-frames")
     b.add_argument("--key-erode", default="7")
+    b.add_argument("--footprint-only", action="store_true", help="81w: envelope from the mascot footprint only")
     b.add_argument("--key-top", help="default: the shot's key_top, else 1,0.85,0.85,0.6")
     w = sub.add_parser("worker")
     w.add_argument("--gpu", required=True)

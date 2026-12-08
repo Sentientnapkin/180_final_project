@@ -75,8 +75,10 @@ def video_prompts(shot):
     cam = f"Broadcast sports camera panning to follow the play on {s['scene']}, natural motion blur."
     h = (f"One single figure only: a {s['team']} football player in {s['kit']} carries the ball, running at full "
          f"speed. {cam}")
+    move = ("dropping from two legs onto a four-legged gallop" if s.get("reverse")
+            else "rising from a four-legged gallop onto two legs")
     m = (f"One single creature only, visibly part {short}: a {short} head and {fur} fur on a football player's body "
-         f"in {s['kit']}, rising from a four-legged gallop onto two legs and running at full speed. {cam}")
+         f"in {s['kit']}, {move} and running at full speed. {cam}")
     a = (f"One single animal only: {desc} sprints in a natural four-legged gallop, paws pounding the turf. {cam}")
     neg = ("two bodies, second animal, person riding an animal, rider, duplicate head, detached limbs, transparent "
            "ghost, pasted cutout, sideways sliding paws, cartoon, mascot costume, extra players")
@@ -175,3 +177,54 @@ def video_prompts_rt(shot):
     return h, m, a, neg
 
 SHOTS["uw_hl1_81"]["views"] = {0: UW81_VIEWS[1], **UW81_VIEWS}
+
+
+# ---------------- one-way 81 f windows (<id>_81w): the user's final plan ----------------------------------------
+# ANIMAL -> HUMAN: animal keyframe locked on f0-4, animal through ~f28, transition ~f30-62, real frames f76-80 locked
+# (the play continues as real footage after the window). reverse=True (psu): HUMAN -> ANIMAL, the same one-way
+# bundle built on the time-reversed task and flipped back (real f0-4 locked, animal at the end = the TD).
+# Keys k0..k5 are in one-way ROLE order (k0 animal ... k5 real); `idx` / `key_frames` are in forward time for
+# animal -> human and are mirrored (f -> n-1-f) by fb_render / fb_keyframes for reverse shots.
+J3_OW81 = ([[0, 0, 1]] * 7 + [[0, 0.15, 0.85], [0, 0.35, 0.65], [0.05, 0.5, 0.45], [0.15, 0.6, 0.25],
+                               [0.3, 0.55, 0.15], [0.5, 0.45, 0.05], [0.7, 0.3, 0], [0.85, 0.15, 0], [0.95, 0.05, 0]]
+           + [[1, 0, 0]] * 5)
+ENDPOINT_OW81 = ",".join(["0"] * 20 + ["1"])  # one-way fix scaled to 21 slots: anchor only the real (last) slot
+OW81 = dict(oneway81=True, idx=(0, 16, 36, 48, 60, 80), key_frames="0-4,16,36,48,60,76-80", timing="30,62",
+            key_top="1,0.85,0.85,0.6", j3=J3_OW81, endpoint=ENDPOINT_OW81)
+
+
+def ow_shot(animal, team, kit, views, scene, facing, **kw):
+    v = views if isinstance(views, dict) else {k: views for k in range(5)}
+    return {**OW81, "animal": animal, "team": team, "kit": kit, "views": v, "mirror": (), "scene": scene,
+            "facing": facing, **kw}
+
+
+SIDE_R = "side view, head on the right, running to the right"
+SHOTS.update({
+    "uw_hl1_81w": ow_shot("husky", "Washington", "a purple number 1 jersey, gold football pants and a gold helmet",
+                          SIDE_R, "a sunny college football field with green turf, white yard lines and a purple "
+                          "sideline wall", "right"),
+    "cal_hl1_81w": ow_shot("golden bear", "Cal",
+                           "a navy blue number 15 jersey with gold trim, navy football pants and a gold helmet", SIDE_R,
+                           "a sunny college football field with green turf, white yard lines and a gold end zone",
+                           "right"),
+    "lsu_hl1_81w": ow_shot("tiger", "LSU", "a white number 8 jersey with gold trim, gold football pants and a gold helmet",
+                           SIDE_R, "a college football field at night under stadium lights, green turf and a crimson "
+                           "end zone", "right"),
+    "uga_hl3_81w": ow_shot("bulldog", "Georgia", "a red number 19 jersey, white football pants and a red helmet with a "
+                           "black G", "three-quarter rear view, running to the right away from the camera",
+                           "a college football field with green turf, white yard lines and a red and white end zone",
+                           "right"),
+    "tex_hl1_81w": ow_shot("longhorn", "Texas", "a white number 16 jersey with burnt-orange numbers, white football "
+                           "pants and a white helmet", "three-quarter front view, running toward the camera",
+                           "an indoor stadium college football field with green turf and a packed crowd", "left"),
+    "psu_hl1_81w": ow_shot("mountain lion", "Penn State",
+                           "a white number 23 jersey with navy numbers, white football pants and a white helmet",
+                           SIDE_R + " along the sideline", "a college football field with green turf, white yard "
+                           "lines and a sideline crowd", "right", reverse=True),
+})
+
+
+def oneway_like(shot):
+    s = SHOTS[shot]
+    return s.get("oneway81") or not s.get("twoway")
