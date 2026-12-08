@@ -242,7 +242,7 @@ def cmd_analyze(args):
         row["flags"]["schema_pass"] = not row["cond"]["Pass"]
         if vlm:
             b = vlm.get(row["id"])
-            row["flags"]["vlm"] = None if b is None else b != "consistent_A"
+            row["flags"]["vlm"] = None if b is None else b == "consistent_B"  # VLM reliably prefers the genuine ref
     if vlm:
         metrics.append("vlm")
     present = [m for m in MODES if any(r["tag"] == m for r in rows)]
@@ -351,8 +351,8 @@ def write_md(rows, stats, modes, metrics, cnt, red, vlm):
                  f"multi-CC {sum(bool(r['r']['single_body'].get('flag_multi_body')) for r in rs)})")
     if vlm:
         L += ["", "## VLM (Qwen2.5-VL-7B, swap-consistent; clip = A vs task genuine = B)", "",
-              "Flag = anything other than consistent_A (i.e. VLM does not reliably prefer the clip over the genuine "
-              "reference). Inconsistent results are kept and counted.", ""]
+              "Flag = consistent_B (VLM prefers the genuine reference in BOTH orders). Position bias: see vlm_pairs.json "
+              "(first-shown wins often). Inconsistent results are kept and counted, never dropped.", ""]
         from collections import Counter
         L.append("| mode | " + " | ".join(("consistent_A", "consistent_B", "inconsistent", "tie")) + " |")
         L.append("|---|---|---|---|---|")
@@ -361,11 +361,11 @@ def write_md(rows, stats, modes, metrics, cnt, red, vlm):
             L.append(f"| {mode} | " + " | ".join(str(c.get(b, 0)) for b in ("consistent_A", "consistent_B",
                                                                            "inconsistent", "tie")) + " |")
     L += ["", "## Per clip (unblinded)", "", "| id | tag | desc | raw_mag | s_hat peak/end | max CCI | LPIPS-T bbox peak "
-          "| R3 LPIPS | timing max err | SB heur | Pass | failed conditions |", "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+          "| R3 LPIPS | leg midpoint err (f) | SB heur | Pass | failed conditions |", "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in sorted(rows, key=lambda x: (MODES.index(x["tag"]), x["id"])):
         x = r["r"]
         ccis = [leg["CCI"] for leg in x["legs"] if leg["CCI"] is not None]
-        errs = [e.get("error_frames") for k, e in x["timing"]["events"].items() if k != "hold"]
+        errs = [e.get("error_frames") for e in x["timing"].get("midpoints", [])]
         L.append(f"| {r['id']} | {r['tag']} | {r['desc']} | {x['raw_magnitude']} | {x['s_hat_peak']}/{x['s_hat_end']} | "
                  f"{max(ccis) if ccis else None} | {x['lpips_t_bbox_peak'][0]}@{x['lpips_t_bbox_peak'][1]} | "
                  f"{x['r3_lpips_mean']} | {errs} | {x['single_body']['flag']} | {r['cond']['Pass']} | "

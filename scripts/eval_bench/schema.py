@@ -75,7 +75,7 @@ def conditions(f, return_requested=True):
     c = {"Complete": ok("raw_clip_mag", "s_hat_peak"),
          "Return": ok("return") if return_requested else True,
          "SingleBody": ok("single_body_heur"),
-         "Gradual": ok("cci", "lpips_t_bbox", "reversals"),
+         "Gradual": ok("cci", "lpips_t_bbox"),  # reversals: reported alongside CCI, not gated (spec E1.2)
          "OnTime": ok("timing"),
          "Preserved": ok("r3_lpips", "r3_flow", "endpoint_dino", "spill")}
     c["Pass"] = all(c[k] for k in CONDITIONS)

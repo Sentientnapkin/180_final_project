@@ -250,3 +250,11 @@ def test_midpoint_errors_and_flow_rel():
     src, person, plate = synth_task()
     reg, _ = R.build_regions(src, person, plate)
     assert M.source_flow_mag(src, reg["r3"]) < 0.5
+
+
+def test_midpoint_requires_real_crossing():
+    g, legs = timing.parse_schedule("sched_sym_242", 49)
+    # return leg: trajectory is still below 0.5 early in the search window (outbound not done) -> must not count
+    late_out = np.concatenate([np.zeros(14), g[:-14]])
+    m = timing.midpoint_errors(late_out, legs)
+    assert m[1]["observed"] is None or m[1]["observed"] > 29

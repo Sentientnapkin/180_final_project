@@ -158,7 +158,11 @@ def midpoint_errors(s_hat, legs, search=16):
     for leg in legs:
         req = (leg["start"] + leg["end"]) / 2.0
         cond = s >= 0.5 if leg["dir"] > 0 else s < 0.5
-        obs = _first_sustained(cond, leg["start"] - search, leg["end"] + 1 + search)
+        obs = None  # a real crossing: previous frame on the other side, then 2 sustained frames
+        for t in range(max(1, leg["start"] - search), min(len(s) - 1, leg["end"] + 1 + search)):
+            if not cond[t - 1] and cond[t:t + 2].all():
+                obs = t
+                break
         out.append({"dir": leg["dir"], "requested": req, "observed": obs,
                     "error_frames": None if obs is None else round(obs - req, 1)})
     return out
