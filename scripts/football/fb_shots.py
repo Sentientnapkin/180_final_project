@@ -265,5 +265,14 @@ SHOTS["psu_hl1_81w"]["key_frames"] = "0,16,36,48,60,76-80"
 # Role time (reversed): animal r0-28, transition r28-66. Pipeline overrides: pipe_timing / pipe_pf / pipe_j3.
 SHOTS["cal_hl1_81w"].update(reverse=True, idx=(0, 12, 36, 52, 64, 80), key_frames="0,12,36,52,64,76-80",
                             pipe_timing="28,66", pipe_pf=(28, 62), pipe_j3="late")
+# uw A1 (user, 2026-12-08): PLAYER -> HUSKY on a later window 51.6875-56.75 s (candidates/uwh_hl1_81w.mp4): the runner
+# breaks #97's tackle (f0-10), turns up the sideline and drops into the husky, which gallops away from the camera.
+_REAR_L = "three-quarter rear view, running to the left away from the camera"
+SHOTS["uwh_hl1_81w"] = ow_shot("husky", "Washington", "a purple number 1 jersey, gold football pants and a gold helmet",
+                               {0: _REAR_L, 1: _REAR_L, 2: "rear side view, head on the left, running to the left",
+                                3: SIDE_L, 4: SIDE_L},
+                               "a sunny college football field with green turf, white yard lines and a sideline crowd",
+                               "left", reverse=True, idx=(0, 12, 36, 52, 64, 80), key_frames="0,12,36,52,64,76-80", mirror=(0, 1, 2),
+                               pipe_timing="28,66", pipe_pf=(28, 62), pipe_j3="late")
 
 import fb_shots_lsu  # noqa: E402,F401  (LSU two-subject sub-shots lsu2_A / lsu2_B)
