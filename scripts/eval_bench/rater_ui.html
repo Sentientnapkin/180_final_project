@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Morph rating</title>
+<style>
+:root{--bg:#fff;--fg:#191919;--mut:#666;--acc:#257de0;--line:#ddd}
+body{font:14px/1.4 system-ui,sans-serif;margin:0;color:var(--fg);background:var(--bg)}
+header{display:flex;gap:12px;align-items:center;padding:8px 16px;border-bottom:1px solid var(--line)}
+main{padding:12px 16px;max-width:1500px}
+button{font:inherit;padding:6px 12px;border:1px solid var(--line);border-radius:6px;background:#f6f6f6;cursor:pointer}
+button.on,button.primary{background:var(--acc);color:#fff;border-color:var(--acc)}
+video{background:#000;max-width:100%;border-radius:4px}
+.row{display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start}
+.props td{padding:2px 8px}.props label{margin-right:6px}
+.tags label{display:inline-block;margin:2px 10px 2px 0}
+.strip{max-width:100%;margin-top:6px}.mut{color:var(--mut)}
+fieldset{border:1px solid var(--line);border-radius:6px;margin:8px 0}
+</style></head><body>
+<header><b>Blinded morph rating</b>
+ <label>Rater id <input id="rid" size="8"></label>
+ <button id="m1" class="on">1 Rubric</button><button id="m2">2 Pairwise</button>
+ <span id="prog" class="mut"></span>
+ <label><input type="checkbox" id="half"> 0.5x speed</label>
+</header>
+<main id="app"></main>
+<script>
+const FPS=16, PROPS=["single-body integrity","limb organization","full-body transformation","target species accuracy",
+ "ground contact","gradual progression","motion continuity","scene integration"],
+ TAGS=["no_op","hard_cut","cross_dissolve","rider","head_only","timing_off","bg_drift","endpoint_pop"];
+let S=null, mode=1, st={rubric:{},pairs:{}}, order=[], pidx=0, cidx=0;
+const $=id=>document.getElementById(id);
+function rng(seed){let h=0;for(const c of seed)h=(h*31+c.charCodeAt(0))|0;return()=>((h=(h*1103515245+12345)|0)>>>0)/4294967296}
+function shuffle(a,r){a=a.slice();for(let i=a.length-1;i>0;i--){const j=Math.floor(r()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a}
+function rate(){return $("half").checked?0.5:1}
+async function save(){const rid=$("rid").value.trim(); if(!rid){alert("enter a rater id first");return false}
+ localStorage.setItem("rid",rid);localStorage.setItem("st_"+rid,JSON.stringify(st));
+ const r=await fetch("/save",{method:"POST",headers:{"Content-Type":"application/json"},
+  body:JSON.stringify({rater:rid,saved_at:new Date().toISOString(),ua:navigator.userAgent,...st})});return r.ok}
+function vid(id){const v=document.createElement("video");v.src=`media/${id}.mp4`;v.loop=true;v.muted=true;v.autoplay=true;
+ v.playsInline=true;v.playbackRate=rate();v.width=640;v.addEventListener("loadeddata",()=>{v.playbackRate=rate()});return v}
+function strip(id){const d=document.createElement("details");d.innerHTML=`<summary>9-frame strip</summary><img class=strip src="strips/${id}.jpg">`;return d}
+function renderRubric(){const app=$("app");app.innerHTML="";
+ if(cidx>=order.length){app.innerHTML="<p>Rubric done. Thank you. Switch to Pairwise.</p>";$("prog").textContent="";return}
+ const id=order[cidx], prev=st.rubric[id]||{};$("prog").textContent=`clip ${cidx+1}/${order.length}`;
+ const row=document.createElement("div");row.className="row";const left=document.createElement("div");
+ const v=vid(id);left.append(v);
+ const fr=document.createElement("div");fr.className="mut";left.append(fr);setInterval(()=>fr.textContent=`frame ~${Math.floor(v.currentTime*FPS)}`,100);
+ left.append(strip(id));row.append(left);
+ const f=document.createElement("form");let h="<table class=props>";
+ PROPS.forEach((p,i)=>{h+=`<tr><td>${p}</td><td>`+[1,2,3,4,5].map(k=>`<label><input type=radio name=p${i} value=${k} ${prev.props&&prev.props[p]==k?"checked":""} required>${k}</label>`).join("")+"</td></tr>"});
+ h+="</table><fieldset><legend>Overall</legend><label><input type=radio name=ov value=pass required "+(prev.pass===true?"checked":"")+">pass</label> <label><input type=radio name=ov value=fail "+(prev.pass===false?"checked":"")+">fail</label></fieldset>";
+ h+="<fieldset class=tags><legend>Failure tags</legend>"+TAGS.map(t=>`<label><input type=checkbox name=t value=${t} ${(prev.tags||[]).includes(t)?"checked":""}>${t}</label>`).join("")+"</fieldset>";
+ h+="<fieldset><legend>Optional event frames (use the frame counter; blank = not seen)</legend>"+["onset","arrival","return","recovery"].map(e=>`<label>${e} <input type=number min=0 max=200 name=e_${e} value="${prev.events&&prev.events[e]!=null?prev.events[e]:""}" style="width:4em"></label> `).join("")+"</fieldset>";
+ h+="<button type=button id=back>Back</button> <button class=primary>Save & next</button>";f.innerHTML=h;
+ f.onsubmit=async e=>{e.preventDefault();const fd=new FormData(f),props={};PROPS.forEach((p,i)=>props[p]=+fd.get("p"+i));
+  const ev={};["onset","arrival","return","recovery"].forEach(k=>{const x=fd.get("e_"+k);ev[k]=x===""?null:+x});
+  st.rubric[id]={props,pass:fd.get("ov")==="pass",tags:fd.getAll("t"),events:ev,t:Date.now()};
+  if(await save()){cidx++;renderRubric()}};
+ f.querySelector("#back").onclick=()=>{if(cidx>0){cidx--;renderRubric()}};row.append(f);app.append(row)}
+function renderPairs(){const app=$("app");app.innerHTML="";const P=S.pairs;
+ if(pidx>=P.length){app.innerHTML="<p>Pairwise done. Thank you.</p>";$("prog").textContent="";return}
+ const p=P[pidx];$("prog").textContent=`pair ${pidx+1}/${P.length}`;
+ app.innerHTML="<p>Which clip is the better <b>single-body, gradual</b> transformation that keeps the scene intact? Videos play in sync.</p>";
+ const row=document.createElement("div");row.className="row";const a=vid(p.left),b=vid(p.right);a.autoplay=b.autoplay=false;
+ const ca=document.createElement("div"),cb=document.createElement("div");ca.append(a,strip(p.left));cb.append(b,strip(p.right));row.append(ca,cb);app.append(row);
+ let ready=0;const go=()=>{if(++ready==2){a.currentTime=b.currentTime=0;a.play();b.play()}};a.oncanplay=b.oncanplay=null;
+ a.addEventListener("canplay",go,{once:true});b.addEventListener("canplay",go,{once:true});
+ a.addEventListener("seeked",()=>{if(Math.abs(b.currentTime-a.currentTime)>0.05)b.currentTime=a.currentTime});
+ a.addEventListener("timeupdate",()=>{if(Math.abs(b.currentTime-a.currentTime)>0.12)b.currentTime=a.currentTime});
+ const btns=document.createElement("p");[["Left better","left"],["Tie","tie"],["Right better","right"]].forEach(([t,v])=>{
+  const x=document.createElement("button");x.textContent=t;x.onclick=async()=>{
+   st.pairs[pidx]={pair:p.pair,left:p.left,right:p.right,choice:v,winner:v==="tie"?"tie":p[v],t:Date.now()};
+   if(await save()){pidx++;renderPairs()}};btns.append(x," ")});app.append(btns)}
+function render(){$("m1").className=mode==1?"on":"";$("m2").className=mode==2?"on":"";mode==1?renderRubric():renderPairs()}
+function start(){const rid=$("rid").value.trim()||"anon";order=shuffle(S.clips.map(c=>c.id),rng(rid));
+ const old=localStorage.getItem("st_"+rid);if(old){st=JSON.parse(old);cidx=order.findIndex(i=>!st.rubric[i]);if(cidx<0)cidx=order.length;
+  pidx=0;while(st.pairs[pidx])pidx++}else{st={rubric:{},pairs:{}};cidx=0;pidx=0}render()}
+$("m1").onclick=()=>{mode=1;render()};$("m2").onclick=()=>{mode=2;render()};
+$("half").onchange=()=>document.querySelectorAll("video").forEach(v=>v.playbackRate=rate());
+$("rid").value=localStorage.getItem("rid")||"";$("rid").onchange=start;
+fetch("session.json").then(r=>r.json()).then(j=>{S=j;start()});
+</script></body></html>
