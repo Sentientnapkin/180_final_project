@@ -374,6 +374,45 @@ def test_no_clothing_effects_in_prompts():
     assert ANATOMY_VERSION >= 2 and "no clothing effects" in ANATOMY_INSTRUCTIONS.lower()
 
 
+def test_transitions_happen_mid_motion():
+    from morph.generative.keyframes import mid_motion
+    swing = HUMAN.model_copy(update=dict(action="swings hand-over-hand across monkey bars"))
+    assert "middle of a swing" in mid_motion(swing)
+    run = HUMAN.model_copy(update=dict(action="runs along a path"))
+    assert "mid-stride" in mid_motion(run)
+    other = HUMAN.model_copy(update=dict(action="climbs a rope"))
+    assert "climbs a rope" in mid_motion(other)
+
+
+def test_segment_retries_jump_cuts_and_keeps_smoothest():
+    import tempfile
+    from morph.generative import keyframes as kf
+    from morph.generative.metrics import Metrics
+    pops = iter([12.0, 3.0, 9.0])
+    calls = []
+
+    def fake_once(client, seg, k0, k1, out, aspect, res, model, metrics, attempt):
+        calls.append(out)
+        with open(out, "w") as f:
+            f.write(f"attempt {attempt}")
+        return dict(pop_ratio=next(pops), pop_at_s=1.0)
+
+    real, kf._generate_once = kf._generate_once, fake_once
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            m = Metrics(None)
+            seg = kf.Segment(start="a", end="b", seconds=3, prompt="p")
+            k = kf.Keyframe(name="a", time=0, percent=0, path="x")
+            dst = os.path.join(d, "s.mp4")
+            kf.generate_segment(None, seg, k, k, dst, "16:9", "720p", metrics=m,
+                                max_attempts=3, log=lambda *_: None)
+            assert len(calls) == 2                      # stopped once a clean take arrived
+            assert open(dst).read() == "attempt 2"
+            assert m.run["quality"][-1]["attempt_pops"] == [12.0, 3.0]
+    finally:
+        kf._generate_once = real
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in sorted(globals().items()):

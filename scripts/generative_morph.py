@@ -281,10 +281,12 @@ def run_keyframes(args, client, log, M: Metrics, keys, segs, plan, anat, human_c
         else:
             log(f"  segment {i + 1}/{len(segs)}: {sg.start} -> {sg.end} ({sg.seconds}s)")
             kf.generate_segment(client, sg, by_name[sg.start], by_name[sg.end], dst, aspect,
-                                args.resolution, args.model, metrics=M)
-            last = M.run["steps"][-1]
+                                args.resolution, args.model, metrics=M,
+                                max_attempts=args.segment_attempts, log=log)
+            last, q = M.run["steps"][-1], M.run["quality"][-1]
             log(f"    {last['seconds']:.1f}s (generate {last.get('generate_s', 0):.1f}s, "
-                f"download {last.get('download_s', 0):.1f}s)")
+                f"download {last.get('download_s', 0):.1f}s); pop_ratio {q.get('pop_ratio')}"
+                + (f" (best of {q['attempts']}: {q['attempt_pops']})" if q.get("attempts", 1) > 1 else ""))
         result["segments"].append(sg.as_dict())
         _write_result(args.out, result)   # progress survives a crash; use --reuse-segments
 
@@ -375,6 +377,9 @@ def main():
     r.add_argument("--stop-after", choices=["plan", "keyframes"], default=None)
     r.add_argument("--reuse-keyframes", action="store_true",
                    help="keep existing keyframes/kN_*.png (e.g. after reviewing or hand-editing)")
+    r.add_argument("--segment-attempts", type=int, default=3,
+                   help="regenerate a segment that contains a jump cut, up to this many tries "
+                        "in total, keeping the smoothest (1 = no retries)")
     r.add_argument("--reuse-segments", action="store_true",
                    help="keep already generated segments/*.mp4 (resume after a failure)")
     r.add_argument("--no-anatomy", action="store_true", help="skip the anatomy plan (edit/reference)")

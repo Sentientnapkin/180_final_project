@@ -19,12 +19,14 @@ CLOTHES = ("Clothing gets no special treatment: the person transforms straight i
            "like the person as filmed. No tearing, ripping, shredding, bursting, stretching, "
            "hanging, flapping or falling fabric, and no scraps of clothing on the creature.")
 
-STYLE = ("One continuous, photorealistic shot with no cuts. The camera framing and zoom stay "
-         "as in the original and the subject's whole body stays in frame, at the same size, the "
+STYLE = ("One continuous, photorealistic, unbroken take. The camera only moves smoothly and "
+         "continuously, like the original's, and the subject's whole body stays in frame the "
          "whole time. The transformation is a physical, continuous change of shape and texture, "
          "like real skin and bone reshaping: there is only ever ONE body on screen. No "
          "cross-dissolve, no fade, no ghosted or semi-transparent figure, no double exposure, no "
-         "flicker, no extra limbs, no second animal or person appearing. " + CLOTHES)
+         "flicker, no extra limbs, no second animal or person appearing. No jumps in time: "
+         "every frame follows smoothly from the previous one, with no sudden change of pose, "
+         "position, body or camera angle. " + CLOTHES)
 
 
 def _s(x: float) -> str:

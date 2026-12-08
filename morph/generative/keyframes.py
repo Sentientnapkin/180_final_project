@@ -222,6 +222,21 @@ PACING = ("The change progresses steadily and evenly across the entire shot: it 
           "camera's zoom smoothly; the body never suddenly grows or shrinks.")
 
 
+def mid_motion(h: HumanAnalysis) -> str:
+    """Tie the change to the movement itself, so it never happens while the subject is still."""
+    act = h.action.lower()
+    if any(w in act for w in ("swing", "brachiat", "monkey bar", "hang")):
+        how = ("in the middle of a swing: it lets go of one bar, swings through the arc and "
+               "catches the next one while its body changes, and the biggest changes happen as "
+               "the body sweeps through the bottom of the swing. It never hangs still from a bar "
+               "while transforming")
+    elif any(w in act for w in ("run", "sprint", "jog", "gallop")):
+        how = "mid-stride, with the change happening as the limbs swing through each step"
+    else:
+        how = f"in the middle of the movement ({h.action}), never pausing to transform"
+    return f"The transformation happens during the motion, {how}."
+
+
 def _state(k: Keyframe, a: AnimalAnalysis, anat: MorphAnatomy, which: str) -> str:
     if k.percent == 0:
         return f"the {which} image: the person, fully human"
@@ -235,7 +250,9 @@ def segment_prompt(k0: Keyframe, k1: Keyframe, seconds: int, h: HumanAnalysis, a
     h, a = _clean(h, a)
     sp = a.species
     head = (f"A continuous {seconds}-second shot that starts exactly on the first image and ends "
-            f"exactly on the second image. Camera: {h.camera}. The subject keeps moving "
+            f"exactly on the second image. Camera: {h.camera}. If the two images are seen from "
+            f"different camera positions, the camera glides smoothly and continuously from the "
+            f"first viewpoint to the second over the whole shot, in one unbroken take. The subject keeps moving "
             f"{h.direction_of_motion}, doing the same action ({h.action}) at a steady pace the whole "
             f"time, and never stops or turns.")
     if k0.percent == k1.percent == 100:
@@ -254,7 +271,7 @@ def segment_prompt(k0: Keyframe, k1: Keyframe, seconds: int, h: HumanAnalysis, a
             f"{_state(k0, a, anat, 'first')} into {_state(k1, a, anat, 'second')}.{via} "
             f"{'In reverse, joint by joint' if back else 'Joint by joint'}: {anat.mapping_text()}."
             f"{gait}")
-    return f"{head} {body} {PACING} {STYLE}"
+    return f"{head} {body} {mid_motion(h)} {PACING} {STYLE}"
 
 
 def segment_seconds(k0: Keyframe, k1: Keyframe, mode: str | int) -> int:
@@ -285,12 +302,13 @@ def plan_segments(keys: list[Keyframe], h, a, anat, mode="auto") -> list[Segment
     return segs
 
 
-def generate_segment(client, seg: Segment, k0: Keyframe, k1: Keyframe, dst: str, aspect_ratio: str,
-                     resolution: str, model: str = gemini.GENERATION_MODEL,
-                     metrics: Metrics | None = None) -> Segment:
-    metrics = metrics or Metrics(None)
+POP_LIMIT = 5.0   # pop_ratio above this is almost always a jump cut (normal motion is ~1-3)
+
+
+def _generate_once(client, seg: Segment, k0: Keyframe, k1: Keyframe, dst: str, aspect_ratio: str,
+                   resolution: str, model: str, metrics: Metrics, attempt: int) -> dict:
     parts = [gemini.image_part(k0.path), gemini.image_part(k1.path), gemini.text_part(seg.prompt)]
-    with metrics.step("segment", f"{seg.start}->{seg.end}", model=model,
+    with metrics.step("segment", f"{seg.start}->{seg.end}", model=model, attempt=attempt,
                       requested_seconds=seg.seconds, resolution=resolution,
                       prompt_chars=len(seg.prompt)) as rec:
         t = time.perf_counter()
@@ -304,11 +322,44 @@ def generate_segment(client, seg: Segment, k0: Keyframe, k1: Keyframe, dst: str,
         st = video_stats(dst)
         rec.update(actual_seconds=st["duration_s"], fps=st["fps"], width=st["width"],
                    height=st["height"], bytes=st["bytes"])
-    seg.video = dst
     try:
-        metrics.quality("segment", f"{seg.start}->{seg.end}", **segment_quality(dst, k0.path, k1.path))
+        return segment_quality(dst, k0.path, k1.path)
     except Exception as e:  # noqa: BLE001 - quality stats must never break a paid run
-        metrics.quality("segment", f"{seg.start}->{seg.end}", error=repr(e))
+        return dict(error=repr(e))
+
+
+def generate_segment(client, seg: Segment, k0: Keyframe, k1: Keyframe, dst: str, aspect_ratio: str,
+                     resolution: str, model: str = gemini.GENERATION_MODEL,
+                     metrics: Metrics | None = None, max_attempts: int = 1,
+                     pop_limit: float = POP_LIMIT, log=print) -> Segment:
+    """Generate one transition. With max_attempts > 1, a result containing a jump cut
+    (pop_ratio > pop_limit) is regenerated, and the attempt with the smallest pop is kept."""
+    metrics = metrics or Metrics(None)
+    base, ext = os.path.splitext(dst)
+    tries: list[tuple[float, str, dict]] = []
+    for attempt in range(1, max_attempts + 1):
+        out = dst if max_attempts == 1 else f"{base}.try{attempt}{ext}"
+        try:
+            q = _generate_once(client, seg, k0, k1, out, aspect_ratio, resolution, model, metrics,
+                               attempt)
+        except Exception as e:  # noqa: BLE001
+            # the safety filter is not deterministic: a blocked request can pass on a retry
+            if "safety" not in str(e).lower() or attempt == max_attempts:
+                raise
+            log(f"    blocked by the safety filter; retrying")
+            continue
+        pop = q.get("pop_ratio", 0.0)
+        tries.append((pop, out, q))
+        if pop <= pop_limit:
+            break
+        if attempt < max_attempts:
+            log(f"    jump cut detected (pop_ratio {pop:.1f} at {q.get('pop_at_s')}s); retrying")
+    pop, best, q = min(tries, key=lambda x: x[0])
+    if best != dst:
+        shutil.copyfile(best, dst)
+    metrics.quality("segment", f"{seg.start}->{seg.end}", attempts=len(tries),
+                    attempt_pops=[round(p, 2) for p, _, _ in tries], **q)
+    seg.video = dst
     return seg
 
 
