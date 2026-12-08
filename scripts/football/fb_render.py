@@ -103,7 +103,7 @@ def cmd_bundle(a):
     return rc
 
 
-def shot_argv(shot, bundle, seed, steps, cs=0.85, weights=None):
+def shot_argv(shot, bundle, seed, steps, cs=0.85, weights=None, size=(832, 480)):
     h, m, an, neg = video_prompts(shot)
     s = SHOTS[shot]
     rt = s.get("twoway")
@@ -118,7 +118,7 @@ def shot_argv(shot, bundle, seed, steps, cs=0.85, weights=None):
             "--task", str(RENDERS / shot / "assets/task.npz"), "--p_mode", "bg_end", "--xattn_blend", "j3",
             "--prompt_h", h, "--prompt_m", m, "--prompt_a", an, "--xattn_weights", str(wfile),
             "--animal_facing", SHOTS[shot]["facing"], "--conditioning-scale", str(cs), "--gpu", "0",
-            "--width", "832", "--height", "480", "--steps", str(steps), "--no-teacache", "--cfg", "5.5",
+            "--width", str(size[0]), "--height", str(size[1]), "--steps", str(steps), "--no-teacache", "--cfg", "5.5",
             "--seed", str(seed), "--negative-prompt", neg, "--endpoint_weights", endpoint,
             "--out_mp4", "/dev/null"]
 
@@ -139,7 +139,8 @@ def cmd_worker(a):
                 raise RuntimeError(f"preset {job['preset']} needs lora={needs_lora}")
             opts = replace(eng.RenderOptions(), **knobs)
             args = anchored.parse_anchored(shot_argv(job["shot"], job["bundle"], job["seed"], opts.steps,
-                                                     job.get("cs", 0.85), job.get("weights")))
+                                                     job.get("cs", 0.85), job.get("weights"),
+                                                     tuple(job.get("size", (832, 480)))))
             out = Path(job["out_dir"])
             out.mkdir(parents=True, exist_ok=True)
             t0 = time.monotonic()
