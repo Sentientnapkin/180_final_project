@@ -105,14 +105,28 @@ def truncated_length(scheduler, start_sigma: float, steps: int, max_total: int =
     return best
 
 
-def make_schedule(base_scheduler, steps: int, start_sigma: float | None = None, device=None):
+def new_scheduler(base_scheduler, kind="unipc", shift=None):
+    """``unipc``: the pipeline's flow UniPC (optionally with another flow_shift); ``euler``: flow-matching Euler
+    with ``shift`` (default 5, the lightx2v / CausVid few-step recipe)."""
+    if kind == "euler":
+        from diffusers import FlowMatchEulerDiscreteScheduler
+        return FlowMatchEulerDiscreteScheduler(shift=5.0 if shift is None else shift)
+    if kind != "unipc":
+        raise ValueError(f"unknown scheduler {kind}")
+    if shift is None:
+        return type(base_scheduler).from_config(base_scheduler.config)
+    return type(base_scheduler).from_config(base_scheduler.config, flow_shift=shift)
+
+
+def make_schedule(base_scheduler, steps: int, start_sigma: float | None = None, device=None, kind="unipc",
+                  shift=None):
     """Fresh scheduler with timesteps set. Full schedule if ``start_sigma`` is None, otherwise the last
     ``steps`` steps of a length-T schedule (``truncated_length``). Returns (scheduler, info)."""
-    sched = type(base_scheduler).from_config(base_scheduler.config)
+    sched = new_scheduler(base_scheduler, kind, shift)
     if start_sigma is None:
         sched.set_timesteps(steps, device=device)
         return sched, {"total": steps, "start_index": 0, "start_sigma": float(sched.sigmas[0])}
-    probe = type(base_scheduler).from_config(base_scheduler.config)
+    probe = new_scheduler(base_scheduler, kind, shift)
     total = truncated_length(probe, start_sigma, steps)
     sched.set_timesteps(total, device=device)
     sched.timesteps = sched.timesteps[-steps:]
@@ -145,6 +159,8 @@ class RenderOptions:
     cache: str = "none"            # none | teacache | magcache
     cache_threshold: float | None = None
     start_sigma: float | None = None  # only with an init latent
+    scheduler: str = "unipc"       # unipc | euler (few-step distilled LoRA)
+    shift: float | None = None     # flow shift override (None: pipeline default 3 / euler 5)
 
     def as_dict(self):
         return asdict(self)
@@ -312,7 +328,8 @@ def install_sage1():
 
 
 class Engine:
-    def __init__(self, cache_dir, model=VACE_MODEL, revision=VACE_REVISION, compile=False, attention=None):
+    def __init__(self, cache_dir, model=VACE_MODEL, revision=VACE_REVISION, compile=False, attention=None,
+                 lora=None, lora_scale=1.0):
         import torch
         from diffusers import AutoencoderKLWan, WanVACEPipeline
 
@@ -332,6 +349,12 @@ class Engine:
         self.pipe = pipe
         self.device = pipe._execution_device
         self.accel = {"compile": False, "attention": "native"}
+        if lora:  # few-step distill LoRA (T2V-14B; touches the main blocks only, VACE blocks untouched): fuse
+            # into the base weights and drop the adapter, so the denoiser runs at plain-model cost
+            pipe.load_lora_weights(lora, adapter_name="distill")
+            pipe.fuse_lora(lora_scale=lora_scale, components=["transformer"])
+            pipe.unload_lora_weights()
+            self.accel.update(lora=str(lora), lora_scale=lora_scale)
         if attention == "sage1":  # SageAttention 1.x (triton, pip wheel); diffusers' SAGE backend needs >= 2.1.1
             try:
                 install_sage1()
@@ -346,6 +369,8 @@ class Engine:
                 self.accel["attention_error"] = f"{type(e).__name__}: {e}"[:200]
         if compile:
             try:
+                import torch._dynamo
+                torch._dynamo.config.cache_size_limit = 64  # crop renders: one graph per (frames, h, w)
                 pipe.transformer.compile_repeated_blocks(fullgraph=True)
                 self.accel["compile"] = True
             except Exception as e:
@@ -446,13 +471,14 @@ class Engine:
             if init_latent is None:
                 if opts.start_sigma is not None:
                     raise ValueError("start_sigma needs an init latent")
-                sched, info = make_schedule(pipe.scheduler, opts.steps, None, self.device)
+                sched, info = make_schedule(pipe.scheduler, opts.steps, None, self.device, opts.scheduler, opts.shift)
                 latents = pipe.prepare_latents(1, tr.config.in_channels, height, width, len(video), torch.float32,
                                                self.device, generator, None)
             else:
                 if opts.start_sigma is None:
                     raise ValueError("an init latent needs start_sigma")
-                sched, info = make_schedule(pipe.scheduler, opts.steps, opts.start_sigma, self.device)
+                sched, info = make_schedule(pipe.scheduler, opts.steps, opts.start_sigma, self.device, opts.scheduler,
+                                            opts.shift)
                 z0 = init_latent.to(self.device, torch.float32)
                 noise = torch.randn(z0.shape, generator=generator).to(self.device)
                 s = info["start_sigma"]
@@ -538,6 +564,39 @@ def reduced_length(span, stride):
     return lo if abs(lo - target) < abs(hi - target) else hi
 
 
+def crop_box(region, margin=32, mult=16, width=WIDTH, height=HEIGHT):
+    """Tight render crop around ``region`` [T,H,W] (union over time): bbox + ``margin`` px, each side grown to
+    a multiple of ``mult`` (Wan: VAE 8 x patch 2), kept inside the frame. -> (x0, y0, x1, y1)."""
+    ys, xs = np.where(np.asarray(region).any(0))
+    if not len(xs):
+        return 0, 0, width, height
+    out = []
+    for lo, hi, size in ((xs.min() - margin, xs.max() + 1 + margin, width), (ys.min() - margin, ys.max() + 1 + margin, height)):
+        lo, hi = max(0, int(lo)), min(size, int(hi))
+        span = min(size, mult * math.ceil((hi - lo) / mult))
+        lo = min(max(0, (lo + hi - span) // 2), size - span)
+        out.append((lo, lo + span))
+    (x0, x1), (y0, y1) = out
+    return x0, y0, x1, y1
+
+
+def paste_crop(background, crop, box, feather=16):
+    """Paste ``crop`` [T,h,w,3] into ``background`` [T,H,W,3] at ``box`` with a linear ramp over ``feather`` px
+    inside each box side that is not on the frame edge (the crop's VAE-reconstructed plate meets the exact
+    plate without a step). The margin of ``crop_box`` must exceed ``feather`` so the subject is untouched."""
+    x0, y0, x1, y1 = box
+    H, W = background.shape[1:3]
+    h, w = y1 - y0, x1 - x0
+    ramp = lambda n, lo_edge, hi_edge: np.minimum(  # noqa: E731
+        np.ones(n) if lo_edge else (np.arange(n) + 0.5) / feather,
+        np.ones(n) if hi_edge else (n - np.arange(n) - 0.5) / feather).clip(0, 1)
+    wgt = np.minimum.outer(ramp(h, y0 == 0, y1 == H), ramp(w, x0 == 0, x1 == W)).astype(np.float32)[..., None]
+    out = background.copy()
+    region = out[:, y0:y1, x0:x1].astype(np.float32)
+    out[:, y0:y1, x0:x1] = np.rint(region * (1 - wgt) + crop.astype(np.float32) * wgt).astype(np.uint8)
+    return out
+
+
 def resize_frames(frames, width, height, nearest=False):
     import cv2
     interp = cv2.INTER_NEAREST if nearest else cv2.INTER_AREA
@@ -545,8 +604,10 @@ def resize_frames(frames, width, height, nearest=False):
 
 
 class ChainRenderer:
-    def __init__(self, engine: Engine, args: ChainArgs):
-        self.e, self.a = engine, args
+    def __init__(self, engine: Engine, args: ChainArgs, crop_margin=None):
+        """``crop_margin`` (px, None = off): render segments and seams only inside ``crop_box`` of the subject
+        corridor over the clip's frames and paste the crop into the uncropped conditioning frame."""
+        self.e, self.a, self.crop_margin = engine, args, crop_margin
         ns = type("NS", (), {})()
         for k, v in asdict(args).items():
             setattr(ns, k, v)
@@ -555,15 +616,16 @@ class ChainRenderer:
         self.positions, self.timeline, self.segments = cm.plan_segments(
             len(self.source), args.anchor_indices, args.total_frames, args.segment_frames)
 
-    def specs(self, stride=1):
+    def specs(self, stride=1, min_len=5):
         """Per-segment render specs. ``stride`` > 1 (exp 2, real): each segment is generated at reduced frame
         rate, ``reduced_length(span, stride)`` frames over the same source span (anchors unchanged); the
-        caller fills it back to the span (``interp.retime``) before ``place``."""
+        caller fills it back to the span (``interp.retime``) before ``place``. ``min_len``: never below this
+        many frames (9 = 3 latents; segments already that short keep their full rate)."""
         a, out = self.a, []
         s, p, r3, cor = self.source, self.plate, self.r3, self.corridor
         for i, (first, last, length, src) in enumerate(self.segments):
             if stride > 1:
-                length = reduced_length(last - first + 1, stride)
+                length = min(length, max(min_len, reduced_length(last - first + 1, stride)))
                 src = np.rint(np.linspace(src[0], src[-1], length)).astype(int)
             start, end = [cm.compose_anchor(self.keys[j], s[q], p[q], r3[q], cor[q], a.feather, a.anchor_composite)
                           for j, q in ((i, src[0]), (i + 1, src[-1]))]
@@ -587,12 +649,20 @@ class ChainRenderer:
         """Render one segment. ``size`` = (w, h) renders a low-res draft (conditioning resized; mask nearest)."""
         opts = opts or self.base_opts()
         video, mask, (w, h) = spec["video"], spec["mask"], size or (WIDTH, HEIGHT)
-        if (w, h) != (WIDTH, HEIGHT):
+        box = None
+        if self.crop_margin is not None and size is None:
+            box = x0, y0, x1, y1 = crop_box(self.corridor[spec["src"]], self.crop_margin)
+            video, mask, (w, h) = video[:, y0:y1, x0:x1], mask[:, y0:y1, x0:x1], (x1 - x0, y1 - y0)
+        if (w, h) != (WIDTH, HEIGHT) and box is None:
             video = resize_frames(video, w, h)
             mask = np.where(resize_frames(mask, w, h, nearest=True) > 127, GENERATE_MASK, 0).astype(np.uint8)
         frames, lat, st = self.e.render(spec["prompt"], self.a.negative_prompt, video, mask, self.a.conditioning_scale,
                                         h, w, spec["seed"], opts, init_latent=init_latent, mag_ratios=mag_ratios)
         st["segment"] = spec["index"]
+        if box is not None:  # paste into the conditioning background (plate, source Region 3)
+            src = spec["src"]
+            full = np.where(self.r3[src][..., None], self.source[src], self.plate[src])
+            frames, st["crop"] = paste_crop(full, frames, box), [int(v) for v in box]
         return frames, lat, st
 
     def place(self, spec, frames):
@@ -624,11 +694,17 @@ class ChainRenderer:
         guide = sample.copy()
         guide[r3] = source[r3]
         guide[mask] = GRAY_UINT8
-        z0 = e.encode(sample)
+        x0, y0, x1, y1 = (0, 0, WIDTH, HEIGHT) if self.crop_margin is None else crop_box(mask, self.crop_margin)
+        crop = np.s_[:, y0:y1, x0:x1]
+        z0 = e.encode(sample[crop])
         generator = torch.Generator().manual_seed(a.seed + 1000 + i)
-        edited, _, st = e.render(a.prompt + SEAM_SUFFIX, a.negative_prompt, guide,
-                                 mask.astype(np.uint8) * GENERATE_MASK, a.conditioning_scale, HEIGHT, WIDTH,
-                                 a.seed + 1000 + i, opts, init_latent=z0, generator=generator)
+        edited_c, _, st = e.render(a.prompt + SEAM_SUFFIX, a.negative_prompt, guide[crop],
+                                   mask[crop].astype(np.uint8) * GENERATE_MASK, a.conditioning_scale, y1 - y0, x1 - x0,
+                                   a.seed + 1000 + i, opts, init_latent=z0, generator=generator)
+        edited = sample.copy()
+        edited[crop] = edited_c
+        if self.crop_margin is not None:
+            st["crop"] = [x0, y0, x1, y1]
         temporal = cm.seam_weights()
         out = sample.copy()
         for t in range(len(sample)):
@@ -679,6 +755,51 @@ class ChainRenderer:
         return frames, preserved, report, stats
 
     # --- reuse strategies ----------------------------------------------------------------------------------
+    def keyframed_spec(self, stride=1):
+        """Exp 2, single pass: the whole timeline as ONE clip of (len - 1) / stride + 1 frames (49 -> 25 at
+        stride 2, both 4n+1) with all six anchors pinned as VACE keyframes at their timeline positions / stride
+        (rounded), so the morph timing is fixed by the anchors instead of by per-segment clip lengths. Generated
+        frame k sits at output time interp(k, anchor slots, positions); guidance sentences are concatenated."""
+        a, s, p, r3, cor, tl = self.a, self.source, self.plate, self.r3, self.corridor, self.timeline
+        n = (len(tl) - 1) // stride + 1
+        if (n - 1) % 4:
+            raise ValueError(f"{n} frames is not Wan-valid (4n+1)")
+        pos = np.asarray(self.positions)
+        slots = np.rint(pos / stride).astype(int)
+        if np.any(np.diff(slots) < 1):
+            raise ValueError("anchors collide at this stride")
+        t_out = np.interp(np.arange(n), slots, pos)
+        src = tl[np.rint(t_out).astype(int)]
+        guide = np.where(r3[src][..., None], s[src], p[src])
+        gen = cor[src].copy()
+        guide[gen] = GRAY_UINT8
+        anchors = []
+        for j, (k, q) in enumerate(zip(slots, tl[pos])):
+            anchors.append(cm.compose_anchor(self.keys[j], s[q], p[q], r3[q], cor[q], a.feather, a.anchor_composite))
+            guide[k], gen[k] = anchors[-1], False
+        return {"index": 0, "length": int(n), "src": src, "slots": slots.tolist(), "anchors": anchors,
+                "video": guide, "mask": gen.astype(np.uint8) * GENERATE_MASK, "stride": stride,
+                "prompt": f"{a.prompt} {' '.join(a.guidance)}", "seed": a.seed}
+
+    def keyframed_finish(self, spec, frames, method="rife"):
+        """Exact anchors at their slots, then each anchor-to-anchor piece retimed (RIFE) to its span on the
+        full-rate timeline (anchors land on their exact output frames), joined; R3 restored. No seams: one clip.
+        -> (raw, preserved, retime seconds)."""
+        import interp
+        frames = frames.copy()
+        for k, anchor in zip(spec["slots"], spec["anchors"]):
+            frames[k] = anchor
+        t = time.monotonic()
+        pos, slots = self.positions, spec["slots"]
+        parts = []
+        for j in range(len(pos) - 1):
+            piece = frames[slots[j]:slots[j + 1] + 1]
+            span = pos[j + 1] - pos[j] + 1
+            parts.append(piece if len(piece) == span else interp.retime(piece, span, method))
+        raw = self.join_parts(parts)
+        sec = time.monotonic() - t
+        tl = self.timeline
+        return raw, cm.restore_background(raw, self.source[tl], self.r3[tl], self.a.feather), sec
     def coarse_to_fine(self, spec, draft_size=(416, 240), draft_opts=None, refine_opts=None, upsample="pixel"):
         """Exp3: low-res draft -> upsample (decode/upscale/re-encode, or latent trilinear) -> re-noise at
         refine_opts.start_sigma -> refine_opts.steps full-res steps."""

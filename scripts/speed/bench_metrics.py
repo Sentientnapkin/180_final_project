@@ -52,7 +52,8 @@ POP_SIZE, POP_RADIUS = (160, 90), 12
 WALL_KEYS = ("wall_parallel_sec", "render_sec", "wall_s", "wall_time_s", "wall_time", "total_wall_s", "total_s", "elapsed_s", "sec", "seconds")
 CALL_KEYS = ("model_calls", "transformer_calls", "n_model_calls", "nfe", "calls")
 VRAM_KEYS = ("peak_alloc_gb", "peak_vram_gb", "vram_peak_gb", "max_vram_gb", "peak_mem_gb", "vram_gb")
-COLUMNS = ("variant", "frames", "lpips_mean", "lpips_max", "clip_gate_margin", "flicker_warp_err",
+COLUMNS = ("variant", "frames", "lpips_mean", "lpips_max", "clip_gate_margin", "morph_on", "morph_off", "timing_corr",
+           "flicker_warp_err",
            "frame_diff_mean", "seam_pop_max", "seam_pop_mean", "global_pop_ratio", "wall_s", "speedup",
            "gpus", "model_calls", "full_calls", "skipped_calls", "full_res_equiv_calls", "peak_vram_gb", "mp4")
 LOG_FIELDS = ("wall_s", "gpus", "model_calls", "full_calls", "skipped_calls", "full_res_equiv_calls", "peak_vram_gb",
@@ -109,6 +110,19 @@ def seam_pop(diffs, joins, radius=POP_RADIUS):
         d = float(max(diffs[i] for i in touching))
         out.append({"join": int(j), "join_diff": round(d, 3), "local_median": round(med, 3),
                     "pop_ratio": round(d / max(med, 1e-6), 3)})
+    return out
+
+
+def morph_timing(curve, ref=None, k=5):
+    """Morph timing from the per-frame CLIP animal-vs-human margin: smoothed (moving mean over k frames);
+    morph_on / morph_off = first / last frame with smoothed margin > 0 (animal side); timing_corr = Pearson
+    correlation of the smoothed curve with the baseline's (1 = same rise/fall timing)."""
+    c = np.convolve(np.asarray(curve, float), np.ones(k) / k, mode="same")
+    pos = np.where(c > 0)[0]
+    out = {"morph_on": int(pos[0]) if len(pos) else None, "morph_off": int(pos[-1]) if len(pos) else None}
+    if ref is not None and len(ref) == len(c):
+        r = np.convolve(np.asarray(ref, float), np.ones(k) / k, mode="same")
+        out["timing_corr"] = round(float(np.corrcoef(c, r)[0, 1]), 3)
     return out
 
 
@@ -515,6 +529,7 @@ def main():
         vj = joins if len(frames) == n else seam_joins(len(frames))
         m = scorer.score(frames, base, vj, win, vb)
         m.update({k: log.get(k) for k in LOG_FIELDS}, variant=label, mp4=str(mp4))
+        m.update(morph_timing(m["clip_margin_curve"], full["baseline"]["clip_margin_curve"] if full else None))
         if base_log["wall_s"] and m["wall_s"]:
             m["speedup"] = round(base_log["wall_s"] / m["wall_s"], 2)
         full[label] = m
@@ -526,7 +541,9 @@ def main():
              f"{full['baseline']['clip_window'][1]} ({'fg crop' if boxes else 'full frame'}).",
              f"Backends: LPIPS={bk['lpips']}, flow={bk['flow']}, CLIP={bk['clip']}.",
              "lpips vs baseline (lower = closer); clip_gate_margin > 0 passes the gate's animal check; "
-             "flicker_warp_err = flow-warped temporal error, 0-255 (lower = steadier); seam_pop ~1 = invisible join."]
+             "flicker_warp_err = flow-warped temporal error, 0-255 (lower = steadier); seam_pop ~1 = invisible join.",
+             "morph_on / morph_off = first / last frame whose 5-frame-smoothed CLIP lion-vs-human margin is > 0; "
+             "timing_corr = correlation of that smoothed curve with the baseline's (morph timing match)."]
     notes += args.note
     md = write_report(rows, args.csv or out / "results.csv", args.md or out / "RESULTS.md", args.title, notes)
     write_scatter(rows, args.scatter or out / "speed_vs_lpips.png")

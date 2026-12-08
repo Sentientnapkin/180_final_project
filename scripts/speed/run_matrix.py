@@ -67,6 +67,27 @@ CONFIGS = {
     "stack_par3_pseams_compile": dict(MAGCFG, parallel=True, parallel_seams=True, warm=True),
     "stack_s2_par3_compile": dict(MAGCFG, stride=2, parallel=True, parallel_seams=True, warm=True),
 }
+# Phase 3. Distill rows run in a worker started with --lora (lightx2v T2V-14B cfg+step distill, fused):
+# few steps, no CFG, flow-Euler shift 5, seams with seam_steps on the same scheduler. crop = render segments
+# and seams only inside the subject-corridor bbox + margin px (multiple of 16) and paste into the plate.
+# keyframed = exp 2 single pass: the whole timeline as one clip (stride 1: 49 f, 2: 25 f) with all six anchors
+# pinned at their slots, retimed piecewise anchor-to-anchor (no seams). min_len = exp 2 per segment, never
+# below 9 frames (3 latents).
+LX4 = dict(steps=4, cfg=1.0, scheduler="euler", shift=5.0, seam_steps=2)
+PHASE3 = {
+    "lx2v4": dict(LX4, lora=True),
+    "lx2v8": dict(LX4, steps=8, seam_steps=4, lora=True),
+    "lx2v4_par3_pseams_compile": dict(LX4, lora=True, parallel=True, parallel_seams=True, warm=True),
+    "lx2v4_crop_par3_pseams_compile": dict(LX4, lora=True, crop=32, parallel=True, parallel_seams=True, warm=True),
+    "crop": dict(crop=32),
+    "crop_stack_par3_pseams_compile": dict(MAGCFG, crop=32, parallel=True, parallel_seams=True, warm=True),
+    "kf49": dict(keyframed=1),
+    "kf25": dict(keyframed=2),
+    "exp2_min9": dict(stride=2, min_len=9),
+    "kf25_magcfg_compile": dict(MAGCFG, keyframed=2, warm=True),
+    "lx2v4_kf25_compile": dict(LX4, lora=True, keyframed=2, warm=True),
+}
+CONFIGS.update(PHASE3)
 KNOBS.update(CONFIGS)
 PHASE1 = ["baseline_40step", "teacache", "cfg_trunc", "coarse2fine", "seg_chain_reuse", "attempt_scratch",
           "magcache", "attempt_reuse"]
@@ -74,7 +95,11 @@ DEPS = {"magcache": ["baseline_40step"], "attempt_reuse": ["baseline_40step"]}
 SINGLE2 = ["mag_cfg", "exp2_s2", "baseline_compile", "baseline_sage1", "mag_cfg_sage1"]
 PARALLEL = ["parallel_segments", "stack_par3", "stack_par3_pseams", "stack_s2_par3", "stack_par3_pseams_compile",
             "stack_s2_par3_compile"]
+SINGLE3 = ["lx2v4", "lx2v8", "crop", "kf49", "kf25", "exp2_min9", "kf25_magcfg_compile", "lx2v4_kf25_compile"]
+PARALLEL += ["lx2v4_par3_pseams_compile", "lx2v4_crop_par3_pseams_compile", "crop_stack_par3_pseams_compile"]
+SINGLE2 += SINGLE3
 ALL = PHASE1 + SINGLE2 + PARALLEL
+OPT_KEYS = ("steps", "cfg", "scheduler", "shift")
 
 
 # ----------------------------------------------------------------------------------------------------------
@@ -179,10 +204,14 @@ def run_unit(engine, unit, root, smoke, _warm=False):
     ca = eng.ChainArgs(**args)
     if smoke:
         ca.steps = 4
-    r = eng.ChainRenderer(engine, ca)
+    if bool(knobs.get("lora")) != bool(engine.accel.get("lora")):
+        raise RuntimeError(f"{name}: lora knob and worker --lora disagree")
+    if "seam_steps" in knobs:
+        ca.seam_steps = knobs["seam_steps"]
+    r = eng.ChainRenderer(engine, ca, crop_margin=knobs.get("crop"))
     stride = knobs.get("stride", 1) if name in CONFIGS else 1
-    specs = r.specs(stride)
-    base = r.base_opts()
+    specs = r.specs(stride, knobs.get("min_len", 5))
+    base = replace(r.base_opts(), **{k: knobs[k] for k in OPT_KEYS if k in knobs and not (smoke and k == "steps")})
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
     c0 = dict(engine.counters)
@@ -223,6 +252,28 @@ def run_unit(engine, unit, root, smoke, _warm=False):
                    peak_reserved_gb=round(torch.cuda.max_memory_reserved() / 2**30, 1))
         (pd / f"seg{spec['index']}.json").write_text(json.dumps(log, indent=1))
         return {"variant": name, "segment": spec["index"], "sec": round(sec, 2)}
+
+    if knobs.get("keyframed"):  # exp 2 single pass: one clip, no seams
+        spec = r.keyframed_spec(knobs["keyframed"])
+        seg_opts, _ = cfg_opts(base, knobs)
+        mag = (json.loads((root / "baseline_40step" / "mag_ratios.json").read_text())
+               if knobs.get("cache") == "magcache" else None)
+        frames, lat, st = r.segment(spec, seg_opts, mag_ratios=mag)
+        raw, preserved, retime_sec = r.keyframed_finish(spec, frames)
+        torch.cuda.synchronize()
+        render_sec = time.monotonic() - t0
+        write_outputs(d, raw, preserved)
+        np.savez_compressed(d / "frames_generated.npz", frames=frames, slots=spec["slots"])
+        log.update(render_sec=round(render_sec, 2), segments_sec_sum=round(render_sec - retime_sec, 2),
+                   retime_sec=round(retime_sec, 2), seams_sec=0.0, keyframed={"length": spec["length"],
+                                                                              "slots": spec["slots"]},
+                   segments_calls=call_summary([st]), seams_calls=call_summary([]), **call_summary([st]),
+                   peak_alloc_gb=round(torch.cuda.max_memory_allocated() / 2**30, 1),
+                   peak_reserved_gb=round(torch.cuda.max_memory_reserved() / 2**30, 1),
+                   cache_counters={k: engine.counters[k] - c0[k] for k in c0}, seams=[],
+                   segment_stats=[strip(st)], seam_stats=[])
+        (d / "log.json").write_text(json.dumps(log, indent=1))
+        return {"variant": name, "render_sec": log["render_sec"], "calls": log["model_calls"]}
 
     seg_stats, seg_secs, parts, latents = [], [], [], []
     if kind == "finalize":
@@ -331,7 +382,7 @@ def worker_main(a):
     os.dup2(2, 1)  # stray prints -> worker log
     import engine as eng
     root = Path(a.out_root)
-    e = eng.Engine(root / "_cache", compile=a.compile, attention=a.attention)
+    e = eng.Engine(root / "_cache", compile=a.compile, attention=a.attention, lora=a.lora, lora_scale=a.lora_scale)
     proto.write(json.dumps({"ready": True, "load_sec": round(e.load_seconds, 1), "accel": e.accel}) + "\n")
     for line in sys.stdin:
         unit = json.loads(line)
@@ -481,7 +532,8 @@ def coordinator(a):
     def worker(gpu):
         cmd = (f"cd {REPO} && source scripts/env_gpu.sh {gpu} && exec \"$RT\" {HERE / 'run_matrix.py'} --worker "
                f"--out-root {root}" + (" --smoke" if a.smoke else "") + (" --compile" if a.compile else "")
-               + (f" --attention {a.attention}" if a.attention else ""))
+               + (f" --attention {a.attention}" if a.attention else "")
+               + (f" --lora {a.lora} --lora-scale {a.lora_scale}" if a.lora else ""))
         with open(logs / f"worker_gpu{gpu}.log", "a") as lf:
             p = subprocess.Popen(["bash", "-c", cmd], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=lf,
                                  text=True, bufsize=1)
@@ -546,6 +598,8 @@ def main():
     ap.add_argument("--smoke", action="store_true", help="4-step segments, scaled-down reuse steps, out-root _smoke")
     ap.add_argument("--compile", action="store_true", help="torch.compile repeated blocks (if it works)")
     ap.add_argument("--attention", default=None, help="diffusers attention backend, e.g. sage (if installed)")
+    ap.add_argument("--lora", default=None, help="fuse this distill LoRA into every worker's transformer")
+    ap.add_argument("--lora-scale", type=float, default=1.0)
     ap.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--summarize-only", action="store_true")
     a = ap.parse_args()
