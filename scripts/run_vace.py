@@ -111,6 +111,14 @@ def render_extended(args, output):
         # The pipeline never upscales conditioning video, so match the output size here.
         frames_in = [frame.resize(size, Image.Resampling.LANCZOS) for frame in frames_in]
         masks_in = [frame.resize(size, Image.Resampling.NEAREST) for frame in masks_in]
+        # LANCZOS rings across mask edges; restore the VACE invariant (RGB under 255 == 128).
+        import numpy as np
+        fixed = []
+        for frame, m in zip(frames_in, masks_in):
+            rgb, gen = np.array(frame), np.array(m) == 255
+            rgb[gen] = 128
+            fixed.append(Image.fromarray(rgb))
+        frames_in = fixed
     reference = None
     if args.reference_image is not None:
         reference = Image.open(args.reference_image).convert("RGB").resize(size, Image.Resampling.LANCZOS)
