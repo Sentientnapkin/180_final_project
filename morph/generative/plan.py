@@ -73,8 +73,22 @@ class Timeline:
 DEFAULT_FRACTIONS = (0.2, 0.38, 0.62, 0.82)
 
 
+def _widen(a: float, b: float, length: float, lo: float, hi: float) -> tuple[float, float]:
+    """Grow [a, b] symmetrically to at least `length`, staying inside [lo, hi]."""
+    if b - a >= length:
+        return a, b
+    c = (a + b) / 2
+    a, b = c - length / 2, c + length / 2
+    if a < lo:
+        a, b = lo, lo + length
+    if b > hi:
+        a, b = hi - length, hi
+    return max(a, lo), min(b, hi)
+
+
 def make_timeline(duration: float, human: HumanAnalysis | None = None,
-                  overrides: dict | None = None, min_gap: float = 0.5) -> Timeline:
+                  overrides: dict | None = None, min_gap: float = 0.5,
+                  min_transition: float = 0.0) -> Timeline:
     """Timeline from the VLM's suggestions (if sane), defaults otherwise, then user overrides.
     Enforces 0 <= morph_in < full_animal < morph_out < full_human <= duration."""
     d = duration
@@ -88,6 +102,12 @@ def make_timeline(duration: float, human: HumanAnalysis | None = None,
         if overrides and overrides.get(k) is not None:
             vals[i] = float(overrides[k])
     vals = [min(max(v, 0.0), d) for v in vals]
+    if min_transition:
+        # long transitions read as anatomy changing; ~1 s ones read as a cut or a cross-fade.
+        # Keep >= min_gap of pure human at each end and >= min_gap of pure animal in the middle.
+        mid = (vals[1] + vals[2]) / 2
+        vals[0], vals[1] = _widen(vals[0], vals[1], min_transition, min_gap, mid - min_gap / 2)
+        vals[2], vals[3] = _widen(vals[2], vals[3], min_transition, mid + min_gap / 2, d - min_gap)
     if any(b - a < min_gap * 0.5 for a, b in zip(vals, vals[1:])):
         raise ValueError(f"timeline must be increasing with gaps >= {min_gap * 0.5:.2f}s: "
                          f"{dict(zip(keys, vals))}")

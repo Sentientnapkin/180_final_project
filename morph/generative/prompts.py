@@ -41,8 +41,26 @@ def _a(word: str) -> str:
     return ("an " if word[:1].lower() in "aeiou" else "a ") + word
 
 
-def _phases(tl: Timeline, h: HumanAnalysis, a: AnimalAnalysis, stagger: str) -> list[str]:
+def _phases(tl: Timeline, h: HumanAnalysis, a: AnimalAnalysis, stagger: str,
+            anat=None) -> list[str]:
     sp = a.species
+    if anat is not None:
+        return [
+            f"[0-{_s(tl.morph_in)}s] The person {h.action}, exactly as in the original.",
+            f"[{_s(tl.morph_in)}-{_s(tl.full_animal)}s] Without breaking stride, the body "
+            f"physically transforms into the {sp} from the reference images. At about a quarter "
+            f"of the way: {anat.stage(25)} Halfway: {anat.stage(50)} Three quarters: "
+            f"{anat.stage(75)} Joint by joint: {anat.mapping_text()}. Stride hand-off: "
+            f"{anat.gait_handoff}",
+            f"[{_s(tl.full_animal)}-{_s(tl.morph_out)}s] The subject is now entirely the {sp} "
+            f"({a.appearance}), {h.direction_of_motion}, facing the same way and keeping the "
+            f"same speed as the person, moving the way {_a(sp)} does: {a.gait}.",
+            f"[{_s(tl.morph_out)}-{_s(tl.full_human)}s] Still in motion, the body transforms "
+            f"back through the same stages in reverse ({anat.stage(75)} then {anat.stage(50)} "
+            f"then {anat.stage(25)}) into the same person. Rising: {anat.gait_return}",
+            f"[{_s(tl.full_human)}-{_s(tl.duration)}s] The original person, identical in "
+            f"appearance and clothing to the start, finishes the action on two legs.",
+        ]
     return [
         f"[0-{_s(tl.morph_in)}s] The person {h.action}, exactly as in the original.",
         f"[{_s(tl.morph_in)}-{_s(tl.full_animal)}s] Without breaking stride, the person "
@@ -61,7 +79,7 @@ def _phases(tl: Timeline, h: HumanAnalysis, a: AnimalAnalysis, stagger: str) -> 
 
 
 def build_edit_prompt(h: HumanAnalysis, a: AnimalAnalysis, tl: Timeline,
-                      stagger: str = STAGGER, extra: str = "") -> str:
+                      stagger: str = STAGGER, extra: str = "", anat=None) -> str:
     """Prompt for editing the uploaded human video, with animal reference images."""
     h, a = _clean(h, a)
     lines = [
@@ -71,7 +89,7 @@ def build_edit_prompt(h: HumanAnalysis, a: AnimalAnalysis, tl: Timeline,
         f"({h.direction_of_motion}) the same as the original.",
         "The attached images show the animal to use; match its appearance exactly (but not "
         "its background, pose or speed).",
-        *_phases(tl, h, a, stagger),
+        *_phases(tl, h, a, stagger, anat),
         STYLE,
         "Keep everything else the same.",
     ]
@@ -81,7 +99,7 @@ def build_edit_prompt(h: HumanAnalysis, a: AnimalAnalysis, tl: Timeline,
 
 
 def build_reference_prompt(h: HumanAnalysis, a: AnimalAnalysis, tl: Timeline,
-                           stagger: str = STAGGER, extra: str = "") -> str:
+                           stagger: str = STAGGER, extra: str = "", anat=None) -> str:
     """Prompt for generating from scratch with human + animal reference images."""
     h, a = _clean(h, a)
     lines = [
@@ -90,7 +108,7 @@ def build_reference_prompt(h: HumanAnalysis, a: AnimalAnalysis, tl: Timeline,
         f"in {h.setting}. Camera: {h.camera}.",
         f"The animal is the {a.species} from the second set of reference images; match its "
         f"appearance exactly.",
-        *_phases(tl, h, a, stagger),
+        *_phases(tl, h, a, stagger, anat),
         STYLE,
     ]
     if extra:

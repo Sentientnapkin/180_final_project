@@ -72,17 +72,35 @@ animal.mp4 ┘   appearance, gait, setting, timing  └─ timecoded prompt [0-2
                        Gemini Omni Flash: edit human clip + animal refs ──► morph.mp4, compare.mp4
 ```
 
-* **Analysis** (`gemini-3.8-flash`): each clip is uploaded and described with a JSON schema (`morph/generative/plan.py`). The human analysis also proposes the morph timing: start the morph on a lean or drop forward, morph back on a push-off.
-* **Generation** (`gemini-omni-1.2-flash`, Interactions API): `--strategy edit` (default) edits the uploaded human clip, which keeps its scene, camera and motion, using up to 3 animal reference images. `--strategy reference` generates a new shot from human and animal reference images only.
+* **Analysis** (`gemini-3.8-flash`): each clip is uploaded and described with a JSON schema (`morph/generative/plan.py`): appearance, setting, camera, which way the subject faces, morph timing, and the best animal frames (one animal, doing the person's action). Animal frames are mirrored automatically when the animal faces the other way.
+* **Anatomy plan** (`morph/generative/anatomy.py`): a second call writes the species-specific transformation:
+  * human → animal joint correspondences (arms → forelegs, heel lifting into the hock, tail growing from the base of the spine...);
+  * what the body looks like at 25 / 50 / 75 %;
+  * how the running stride hands off to the animal's gait, and how it rises back onto two legs.
+* **`--strategy keyframes` (default)** (`morph/generative/keyframes.py`):
+  1. An image model (`gemini-nano-banana-2.1`) edits real frames of the clip into 50 % hybrid and full-animal keyframes, in the person's exact position, scale and stride phase.
+  2. Each transition (human → 50 % → animal → animal → 50 % → human) is generated as its own Omni first-image → last-image interpolation, with a prompt for only that part of the anatomy change.
+  3. The result is stitched between the real footage before and after. The end anchors are real frames, so the joins match.
+  4. `--stop-after keyframes` lets you review `keyframes/sheet.jpg` before paying for video. To redo one keyframe, delete it and re-run with `--reuse-keyframes`.
+* **`--strategy edit`**: one Omni pass edits the whole uploaded clip (≤ 15 s), guided by the animal frames and a timecoded prompt that includes the anatomy plan. It's cheaper but gives less control, and transitions tend to come out as pasted heads or cross-fades. `--strategy reference` generates the whole shot from reference images.
+* **Framing**: the generators only output 16:9 or 9:16, so the human clip is center-cropped to that first (`--fit crop`). Otherwise keyframes get reframed and the joins don't line up.
 * **Why not two videos straight into the generator?** Omni doesn't support reasoning over multiple input videos in one request. So the animal video goes in through the VLM's description and the reference frames.
-* **Limits:** output length is 3–15 s, so the human clip is trimmed to at most 15 s (`--human-start`, `--duration`). Editing uploaded videos is unavailable in the EEA, Switzerland and the UK, and Omni may refuse inputs containing certain recognizable people.
+* **Limits:**
+  * Omni segments are 3–10 s each (interpolation) or 3–15 s (edit).
+  * Editing uploaded videos is unavailable in the EEA, Switzerland and the UK.
+  * Omni may refuse inputs containing certain recognizable people.
 
 ```bash
 export GEMINI_API_KEY=...
+# keyframes: make and review the hybrid keyframes, then generate the transitions from them
+python scripts/generative_morph.py run --human data/me.mp4 --animal data/wolf.mp4 --out outputs/kf --stop-after keyframes
+python scripts/generative_morph.py run --human data/me.mp4 --animal data/wolf.mp4 --out outputs/kf \
+    --plan outputs/kf/plan.json --reuse-keyframes          # add --reuse-segments to resume
+# single-pass edit strategy:
 # 1. plan only (analysis calls, no generation); then read outputs/gen1/prompt.txt
-python scripts/generative_morph.py run --human data/me.mp4 --animal data/wolf.mp4 --out outputs/gen1 --dry-run
+python scripts/generative_morph.py run --strategy edit --human data/me.mp4 --animal data/wolf.mp4 --out outputs/gen1 --dry-run
 # 2. generate, reusing the plan (edit prompt.txt first if you like)
-python scripts/generative_morph.py run --human data/me.mp4 --animal data/wolf.mp4 --out outputs/gen1 \
+python scripts/generative_morph.py run --strategy edit --human data/me.mp4 --animal data/wolf.mp4 --out outputs/gen1 \
     --plan outputs/gen1/plan.json --prompt-file outputs/gen1/prompt.txt
 # 3. follow-up edits in the same Omni conversation
 python scripts/generative_morph.py refine --from outputs/gen1 "Make the morph back to human slower."

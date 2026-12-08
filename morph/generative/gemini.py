@@ -89,8 +89,9 @@ def analyze_animal(client, video_file, duration: float, model: str = ANALYSIS_MO
 # --------------------------------------------------------------------------- generation
 def image_part(path: str) -> dict:
     with open(path, "rb") as f:
-        data = base64.b64encode(f.read()).decode()
-    return {"type": "image", "data": data, "mime_type": "image/jpeg"}
+        raw = f.read()
+    mime = "image/png" if raw[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
+    return {"type": "image", "data": base64.b64encode(raw).decode(), "mime_type": mime}
 
 
 def video_part(uploaded) -> dict:

@@ -175,6 +175,104 @@ def test_old_plans_without_facing_still_load():
     assert HumanAnalysis.model_validate(d).facing == "unclear"
 
 
+from morph.generative import keyframes as kf  # noqa: E402
+from morph.generative.anatomy import MorphAnatomy, PartMapping, Stage  # noqa: E402
+
+ANAT = MorphAnatomy(
+    part_mapping=[PartMapping(human_part="arms", animal_part="forelegs", how_it_changes="lengthen"),
+                  PartMapping(human_part="feet", animal_part="hind paws", how_it_changes="heel lifts into hock")],
+    stages=[Stage(percent=25, description="S25."), Stage(percent=50, description="S50."),
+            Stage(percent=75, description="S75.")],
+    gait_handoff="HANDOFF.", gait_return="RETURN.", avoid=["extra limbs"])
+
+
+def test_min_transition_widens_short_morphs():
+    short = HUMAN.model_copy(update=dict(morph_in_start_s=2.0, full_animal_s=3.2,
+                                         morph_out_start_s=6.0, full_human_s=7.2))
+    tl = make_timeline(11, short, min_transition=2.5)
+    assert tl.full_animal - tl.morph_in >= 2.49 and tl.full_human - tl.morph_out >= 2.49
+    assert 0 < tl.morph_in < tl.full_animal < tl.morph_out < tl.full_human < 11
+
+
+def test_schedule_and_segment_prompts():
+    tl = make_timeline(10, HUMAN)
+    keys = kf.schedule(tl, 6)
+    assert [k.percent for k in keys] == [0, 50, 100, 100, 50, 0]
+    assert [k.time for k in keys] == [2.0, 3.0, 4.0, 7.0, 8.0, 9.0]
+    segs = kf.plan_segments(keys, HUMAN, ANIMAL, ANAT)
+    assert len(segs) == 5 and all(3 <= s.seconds <= 10 for s in segs)
+    p_in1, p_in2, p_lion, p_out1, p_out2 = (s.prompt for s in segs)
+    assert "S25." in p_in1 and "S50." not in p_in1 and "HANDOFF." in p_in1
+    assert "S75." in p_in2 and "S25." not in p_in2
+    assert "grey wolf throughout" in p_lion and "S50." not in p_lion
+    assert "S75." in p_out1 and "RETURN." in p_out1 and "back" in p_out1
+    assert "S25." in p_out2 and "fully human" in p_out2
+    assert kf.segment_seconds(keys[2], keys[3], "auto") == 3
+    assert len(kf.schedule(tl, 4)) == 4
+
+
+def test_make_keyframes_order_and_inputs():
+    """Animals are generated before hybrids, and each hybrid gets its own transition's animal."""
+    with tempfile.TemporaryDirectory() as d:
+        clip = os.path.join(d, "h.mp4")
+        _make_video(clip, seconds=10)
+        ref = os.path.join(d, "ref.jpg")
+        cv2.imwrite(ref, np.zeros((8, 8, 3), np.uint8))
+        _, png = cv2.imencode(".png", np.zeros((12, 16, 3), np.uint8))   # same 4:3 as the clip
+        calls = []
+
+        def create(**body):
+            calls.append(body)
+            return SimpleNamespace(output_image=SimpleNamespace(data=base64.b64encode(png.tobytes()).decode()))
+        client = SimpleNamespace(interactions=SimpleNamespace(create=create))
+        keys = kf.make_keyframes(client, kf.schedule(make_timeline(10, HUMAN), 6), clip, [ref],
+                                 HUMAN, ANIMAL, ANAT, os.path.join(d, "kf"), "16:9", log=lambda m: None)
+        assert all(os.path.exists(k.path) for k in keys)
+        assert len(calls) == 4                                   # 2 animals + 2 hybrids
+        prompts = [c["input"][0]["text"] for c in calls]
+        assert "fully transformed" in prompts[0] and "same individual animal" in prompts[1]
+        assert "50% of the way" in prompts[2] and "from the person into" in prompts[2]
+        assert "back from the animal" in prompts[3]
+        assert calls[0]["response_format"]["type"] == "image"
+        # each hybrid's 2nd image is the animal keyframe of its own transition
+        by = {k.name: k for k in keys}
+        img = lambda c, i: base64.b64decode(c["input"][1 + i]["data"])  # noqa: E731
+        assert img(calls[2], 1) == open(by["k2_animal"].path, "rb").read()
+        assert img(calls[3], 1) == open(by["k3_animal"].path, "rb").read()
+        kf.contact_sheet(keys, os.path.join(d, "sheet.jpg"))
+        assert cv2.imread(by["k2_animal"].path).shape[:2] == (120, 160)   # resized to source
+
+
+def test_trim_crops_wide_clip_to_16_9():
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "wide.mp4")
+        vw = cv2.VideoWriter(src, cv2.VideoWriter_fourcc(*"mp4v"), 10, (1280, 594))
+        for _ in range(10):
+            vw.write(np.zeros((594, 1280, 3), np.uint8))
+        vw.release()
+        out = trim_video(src, os.path.join(d, "c.mp4"), crop_aspect="16:9")
+        i = probe(out)
+        assert abs(i.width / i.height - 16 / 9) < 0.01, (i.width, i.height)
+
+
+def test_stitch_lengths():
+    with tempfile.TemporaryDirectory() as d:
+        clip = os.path.join(d, "h.mp4")
+        _make_video(clip, seconds=10, fps=24)
+        keys = kf.schedule(make_timeline(10, HUMAN), 4)          # anchors 2, 4, 7, 9 s
+        segs = []
+        for i in range(3):
+            v = os.path.join(d, f"s{i}.mp4")
+            _make_video(v, seconds=3, fps=24)
+            segs.append(kf.Segment("a", "b", 3, "", video=v))
+        out = kf.stitch(clip, keys, segs, os.path.join(d, "out.mp4"), (320, 180), 24, 10)
+        info = probe(out)
+        # 2 s head + 3 x (3 s - 1 frame) + (1 s tail - 1 frame)
+        expected = 2 + 3 * (3 - 1 / 24) + (1 - 1 / 24)
+        assert abs(info.duration - expected) < 0.15, info.duration
+        assert (info.width, info.height) == (320, 180)
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in sorted(globals().items()):

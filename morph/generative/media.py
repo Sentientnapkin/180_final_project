@@ -41,8 +41,13 @@ def probe(path: str) -> VideoInfo:
 
 
 def trim_video(src: str, dst: str, start: float = 0.0, duration: float | None = None,
-               max_side: int | None = 1280, keep_audio: bool = False) -> str:
-    """Re-encode `src` to an H.264 mp4 window [start, start+duration] (ffmpeg)."""
+               max_side: int | None = 1280, keep_audio: bool = False,
+               crop_aspect: str | None = None) -> str:
+    """Re-encode `src` to an H.264 mp4 window [start, start+duration] (ffmpeg).
+
+    crop_aspect="16:9" / "9:16" center-crops to that aspect first (the generators only output
+    these, so the real footage must share their framing for keyframes and joins to line up).
+    """
     if not shutil.which("ffmpeg"):
         raise RuntimeError("ffmpeg is required (brew install ffmpeg)")
     os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
@@ -50,8 +55,11 @@ def trim_video(src: str, dst: str, start: float = 0.0, duration: float | None = 
     if duration:
         cmd += ["-t", f"{duration:.3f}"]
     vf = ["pad=ceil(iw/2)*2:ceil(ih/2)*2"]
+    if crop_aspect:
+        aw, ah = (int(x) for x in crop_aspect.split(":"))
+        vf.insert(0, f"crop='min(iw,ih*{aw}/{ah})':'min(ih,iw*{ah}/{aw})'")
     if max_side:
-        vf.insert(0, f"scale='if(gt(iw,ih),min(iw,{max_side}),-2)':'if(gt(iw,ih),-2,min(ih,{max_side}))'")
+        vf.insert(1 if crop_aspect else 0, f"scale='if(gt(iw,ih),min(iw,{max_side}),-2)':'if(gt(iw,ih),-2,min(ih,{max_side}))'")
     cmd += ["-vf", ",".join(vf), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18"]
     cmd += ["-c:a", "aac"] if keep_audio else ["-an"]
     subprocess.run(cmd + [dst], check=True)

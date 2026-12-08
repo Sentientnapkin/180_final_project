@@ -1,0 +1,70 @@
+"""Anatomically grounded morph plan.
+
+A VLM writes a species-specific plan for HOW a human body becomes the animal's body:
+which human structure becomes which animal structure, what the hybrid looks like at
+25 / 50 / 75 %, and how the human's stride hands off to the animal's gait (and back).
+These descriptions drive both the hybrid keyframe images and the video prompts.
+"""
+from __future__ import annotations
+
+from pydantic import BaseModel, Field
+
+from .plan import AnimalAnalysis, HumanAnalysis
+
+
+class PartMapping(BaseModel):
+    human_part: str = Field(description="e.g. 'arms (shoulder, elbow, wrist, hand)'")
+    animal_part: str = Field(description="e.g. 'forelegs (scapula, elbow, carpus, forepaw)'")
+    how_it_changes: str = Field(description="the physical change, joint by joint, keeping it attached and load-bearing")
+
+
+class Stage(BaseModel):
+    percent: int = Field(description="25, 50 or 75")
+    description: str = Field(description="what the whole body looks like at this point, head to tail, "
+                                         "including posture, which limbs touch the ground, proportions, skin/fur coverage")
+
+
+class MorphAnatomy(BaseModel):
+    part_mapping: list[PartMapping]
+    stages: list[Stage] = Field(description="exactly three stages: 25, 50 and 75 percent human->animal")
+    gait_handoff: str = Field(description="how the human's running stride continues into the animal's gait "
+                                          "without a pause: lean, hand plant, which limb pairs move together")
+    gait_return: str = Field(description="how the animal rises back onto two legs mid-stride")
+    avoid: list[str] = Field(description="anatomical mistakes to avoid")
+
+    def stage(self, pct: int) -> str:
+        return min(self.stages, key=lambda s: abs(s.percent - pct)).description
+
+    def mapping_text(self) -> str:
+        return "; ".join(f"{m.human_part} -> {m.animal_part}: {m.how_it_changes.rstrip('.')}"
+                         for m in self.part_mapping)
+
+
+ANATOMY_INSTRUCTIONS = """You are a creature-effects supervisor and comparative anatomist. Plan a \
+believable on-screen physical transformation of a running person into a {species} and back.
+
+Person: {person}. They {action}, moving {direction}. Camera: {camera}.
+Animal: {species}: {appearance}. Its gait for this action: {gait}.
+
+Requirements:
+- Map structures to their true anatomical counterparts (homologies). Every limb stays attached \
+and keeps bearing weight at every moment; no limb appears from nowhere or disappears.
+- Account for the real differences: a human is plantigrade and upright; the {species}'s posture, \
+foot posture (e.g. digitigrade: the heel lifts to become the hock and the animal stands on its \
+toes), shoulder blade position, ribcage depth, spine orientation, neck, skull and muzzle shape, \
+tail (if any, grown from the base of the spine), skin/fur/feathers.
+- Proportions change gradually and in order; describe the body at 25, 50 and 75 percent so an \
+artist could draw each stage. At 50 percent it should read as one coherent hybrid creature mid-stride, \
+not a human with an animal head, and not two overlapping bodies.
+- The stride never stops: describe how the person's arm and leg swing hands off into the animal's \
+limb sequence (which limbs move together) and, for the return, how it rises back onto two legs.
+- Be concrete and visual, not poetic. Keep each field under 90 words."""
+
+
+def plan_anatomy(client, human: HumanAnalysis, animal: AnimalAnalysis, model: str) -> MorphAnatomy:
+    from .gemini import _structured
+    text = ANATOMY_INSTRUCTIONS.format(
+        species=animal.species, person=human.subject_appearance, action=human.action,
+        direction=human.direction_of_motion, camera=human.camera,
+        appearance=animal.appearance, gait=animal.gait)
+    return _structured(client, model, [text], MorphAnatomy)

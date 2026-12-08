@@ -4,14 +4,26 @@
   1. A Gemini VLM watches both clips and returns structured descriptions + morph timing.
   2. Sharp reference frames are pulled from the animal clip (and the human clip).
   3. A timecoded prompt is written: human -> morph -> animal -> morph back -> human.
-  4. Gemini Omni Flash generates the video, either by editing the human clip
-     (--strategy edit, default) or from reference images alone (--strategy reference).
+  4. A Gemini model writes an anatomical morph plan (joint correspondences, 25/50/75 % stages,
+     how the stride hands off to the animal's gait).
+  5. Gemini Omni Flash generates the video:
+     --strategy keyframes (default): an image model turns real frames of the human clip into
+         50 % hybrid and full-animal keyframes; each transition is generated as its own
+         first-frame -> last-frame interpolation; real footage is kept before/after.
+     --strategy edit: one pass editing the whole human clip (cheaper, less control).
+     --strategy reference: one pass from reference images only.
 
 Examples
 --------
 # plan only (cheap: analysis calls, no video generation); inspect prompt.txt first
 python scripts/generative_morph.py run --human data/me_running.mp4 --animal data/wolf.mp4 \
     --out outputs/gen1 --dry-run
+
+# keyframes strategy: make + review the hybrid keyframes, then generate the video from them
+python scripts/generative_morph.py run --human data/me_running.mp4 --animal data/wolf.mp4 \
+    --out outputs/kf --stop-after keyframes          # look at outputs/kf/keyframes/sheet.jpg
+python scripts/generative_morph.py run --human data/me_running.mp4 --animal data/wolf.mp4 \
+    --out outputs/kf --plan outputs/kf/plan.json --reuse-keyframes
 
 # generate, reusing the plan from the dry run (edit prompt.txt by hand if you like)
 python scripts/generative_morph.py run --human data/me_running.mp4 --animal data/wolf.mp4 \
@@ -32,6 +44,8 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from morph.generative import gemini  # noqa: E402
+from morph.generative import keyframes as kf  # noqa: E402
+from morph.generative.anatomy import MorphAnatomy, plan_anatomy  # noqa: E402
 from morph.generative.media import (extract_frames, max_timecode, pick_sharp_times,  # noqa: E402
                                     probe, side_by_side, trim_video)
 from morph.generative.plan import MorphPlan, make_timeline  # noqa: E402
@@ -46,11 +60,18 @@ def cmd_run(args):
     # ---- 1. prepare clips --------------------------------------------------------------
     hinfo = probe(args.human)
     avail = hinfo.duration - args.human_start
-    dur = int(min(args.duration or avail, gemini.MAX_GEN_SECONDS, avail))
+    # keyframes mode never uploads the human clip to Omni, so it isn't bound by the 15 s limit
+    cap = 60 if args.strategy == "keyframes" else gemini.MAX_GEN_SECONDS
+    dur = int(min(args.duration or avail, cap, avail))
     if dur < 3:
         sys.exit(f"human clip must have >= 3 s after --human-start (has {avail:.1f} s)")
+    aspect = hinfo.aspect_ratio if args.aspect == "auto" else args.aspect
     human_clip = trim_video(args.human, os.path.join(args.out, "human_clip.mp4"),
-                            args.human_start, dur)
+                            args.human_start, dur,
+                            crop_aspect=None if args.fit == "none" else aspect)
+    hc = probe(human_clip)
+    if args.fit == "none" and abs(hc.width / hc.height - (16 / 9 if aspect == "16:9" else 9 / 16)) > 0.02:
+        log(f"warning: clip is {hc.width}x{hc.height}, generators output {aspect}; framing will not match")
     ainfo = probe(args.animal)
     animal_clip = trim_video(args.animal, os.path.join(args.out, "animal_clip.mp4"),
                              args.animal_start, min(ainfo.duration - args.animal_start, 60))
@@ -61,9 +82,13 @@ def cmd_run(args):
     human_file = None
 
     # ---- 2. analysis -------------------------------------------------------------------
+    anat = None
     if args.plan:
         with open(args.plan) as f:
-            plan = MorphPlan.model_validate(json.load(f)["analysis"])
+            saved = json.load(f)
+        plan = MorphPlan.model_validate(saved["analysis"])
+        if saved.get("anatomy"):
+            anat = MorphAnatomy.model_validate(saved["anatomy"])
         log(f"loaded plan from {args.plan}")
     else:
         log(f"uploading clips for analysis ({args.analysis_model})")
@@ -79,8 +104,15 @@ def cmd_run(args):
         sys.exit(f"{args.plan} was made for a {plan_duration(args.plan)}s clip but the human clip is "
                  f"now {dur}s (did the video or --duration change?). Re-run with --dry-run.")
 
+    if anat is None and not args.no_anatomy:
+        log("planning morph anatomy")
+        anat = plan_anatomy(client, plan.human, plan.animal, args.analysis_model)
+        for st in anat.stages:
+            log(f"  {st.percent}%: {st.description}")
+
     tl = make_timeline(dur, plan.human, dict(morph_in=args.morph_in, full_animal=args.full_animal,
-                                             morph_out=args.morph_out, full_human=args.full_human))
+                                             morph_out=args.morph_out, full_human=args.full_human),
+                       min_transition=args.min_transition)
     log(f"timeline: {tl.as_dict()}")
 
     # ---- 3. reference frames -----------------------------------------------------------
@@ -109,7 +141,14 @@ def cmd_run(args):
         human_refs = extract_frames(human_clip, h_times, refs_dir, "human")
 
     # ---- 4. prompt ---------------------------------------------------------------------
-    if args.prompt_file:
+    keys, segs = [], []
+    if args.strategy == "keyframes":
+        if anat is None:
+            sys.exit("--strategy keyframes needs the anatomy plan (drop --no-anatomy)")
+        keys = kf.schedule(tl, args.keyframes)
+        segs = kf.plan_segments(keys, plan.human, plan.animal, anat, args.segment_seconds)
+        prompt = "\n\n".join(f"### {sg.start} -> {sg.end} ({sg.seconds}s)\n{sg.prompt}" for sg in segs)
+    elif args.prompt_file:
         with open(args.prompt_file) as f:
             prompt = f.read().strip()
         end = max_timecode(prompt)
@@ -118,23 +157,28 @@ def cmd_run(args):
                      "fix the timecodes or re-run with --dry-run.")
     else:
         build = build_edit_prompt if args.strategy == "edit" else build_reference_prompt
-        prompt = build(plan.human, plan.animal, tl, extra=args.extra_prompt)
+        prompt = build(plan.human, plan.animal, tl, extra=args.extra_prompt, anat=anat)
     with open(os.path.join(args.out, "prompt.txt"), "w") as f:
         f.write(prompt + "\n")
-    aspect = hinfo.aspect_ratio if args.aspect == "auto" else args.aspect
     settings = dict(strategy=args.strategy, duration=dur, aspect_ratio=aspect,
                     resolution=args.resolution, model=args.model, task=args.task,
                     analysis_model=args.analysis_model, human=os.path.abspath(args.human),
                     animal=os.path.abspath(args.animal), human_start=args.human_start)
     with open(os.path.join(args.out, "plan.json"), "w") as f:
-        json.dump(dict(analysis=plan.model_dump(), timeline=tl.as_dict(), settings=settings,
-                       animal_refs=animal_refs, human_refs=human_refs), f, indent=2)
+        json.dump(dict(analysis=plan.model_dump(), anatomy=anat.model_dump() if anat else None,
+                       timeline=tl.as_dict(), settings=settings, animal_refs=animal_refs,
+                       human_refs=human_refs,
+                       keyframes=[vars(k) for k in keys]), f, indent=2)
     print("\n----- prompt -----\n" + prompt + "\n------------------\n")
-    if args.dry_run:
+    if args.dry_run or args.stop_after == "plan":
         log(f"dry run: wrote {args.out}/plan.json and prompt.txt (no video generated)")
         return
 
     # ---- 5. generate -------------------------------------------------------------------
+    if args.strategy == "keyframes":
+        run_keyframes(args, client, log, keys, segs, plan, anat, human_clip, animal_refs,
+                      aspect, settings, dur)
+        return
     if args.strategy == "edit":
         if human_file is None:
             human_file = gemini.upload_and_wait(client, human_clip)
@@ -152,6 +196,44 @@ def cmd_run(args):
     gemini.save_output_video(client, inter, out_mp4)
     side_by_side(human_clip, out_mp4, os.path.join(args.out, "compare.mp4"))
     log(f"done: {out_mp4} (compare.mp4 = input | output)")
+
+
+def run_keyframes(args, client, log, keys, segs, plan, anat, human_clip, animal_refs,
+                  aspect, settings, dur):
+    kdir = os.path.join(args.out, "keyframes")
+    log(f"keyframes ({args.image_model}) at {[k.time for k in keys]}s")
+    keys = kf.make_keyframes(client, keys, human_clip, animal_refs, plan.human, plan.animal,
+                             anat, kdir, aspect, args.image_model, reuse=args.reuse_keyframes,
+                             log=log)
+    sheet = kf.contact_sheet(keys, os.path.join(kdir, "sheet.jpg"))
+    log(f"keyframe sheet: {sheet}")
+    if args.stop_after == "keyframes":
+        log("stopping after keyframes; check them, replace any image by hand if needed, then "
+            "re-run with --plan .../plan.json --reuse-keyframes")
+        return
+
+    total = sum(sg.seconds for sg in segs)
+    log(f"generating {len(segs)} segments, {total}s of video in total")
+    seg_dir = os.path.join(args.out, "segments")
+    os.makedirs(seg_dir, exist_ok=True)
+    by_name = {k.name: k for k in keys}
+    result = dict(segments=[], settings=settings)
+    for i, sg in enumerate(segs):
+        dst = os.path.join(seg_dir, f"{i:02d}_{sg.start}__{sg.end}.mp4")
+        if args.reuse_segments and os.path.exists(dst):
+            sg.video = dst
+            log(f"  reusing {os.path.basename(dst)}")
+        else:
+            log(f"  segment {i + 1}/{len(segs)}: {sg.start} -> {sg.end} ({sg.seconds}s)")
+            kf.generate_segment(client, sg, by_name[sg.start], by_name[sg.end], dst, aspect,
+                                args.resolution, args.model)
+        result["segments"].append(sg.as_dict())
+        _write_result(args.out, result)   # progress survives a crash; use --reuse-segments
+
+    w, h = (1280, 720) if aspect == "16:9" else (720, 1280)
+    out_mp4 = kf.stitch(human_clip, keys, segs, os.path.join(args.out, "morph.mp4"), (w, h),
+                        clip_duration=dur)
+    log(f"done: {out_mp4}")
 
 
 def _record(inter, video: str, instruction: str | None) -> dict:
@@ -210,14 +292,30 @@ def main():
     r.add_argument("--human", required=True, help="video of a person doing the action")
     r.add_argument("--animal", required=True, help="video of the animal doing the action")
     r.add_argument("--out", required=True)
-    r.add_argument("--strategy", choices=["edit", "reference"], default="edit",
-                   help="edit = transform the uploaded human clip (keeps its motion/scene); "
-                        "reference = generate a new shot from reference images")
+    r.add_argument("--strategy", choices=["keyframes", "edit", "reference"], default="keyframes",
+                   help="keyframes = hybrid keyframe images + one interpolation per transition "
+                        "(best anatomy); edit = one pass over the uploaded human clip; "
+                        "reference = one pass from reference images only")
+    r.add_argument("--keyframes", type=int, choices=[4, 6], default=6,
+                   help="6 adds 50%% hybrid keyframes in each transition; 4 = human/animal only")
+    r.add_argument("--image-model", default=kf.IMAGE_MODEL)
+    r.add_argument("--segment-seconds", default="auto",
+                   help="length of each generated transition segment, 3-10 or 'auto'")
+    r.add_argument("--stop-after", choices=["plan", "keyframes"], default=None)
+    r.add_argument("--reuse-keyframes", action="store_true",
+                   help="keep existing keyframes/kN_*.png (e.g. after reviewing or hand-editing)")
+    r.add_argument("--reuse-segments", action="store_true",
+                   help="keep already generated segments/*.mp4 (resume after a failure)")
+    r.add_argument("--no-anatomy", action="store_true", help="skip the anatomy plan (edit/reference)")
+    r.add_argument("--min-transition", type=float, default=2.5,
+                   help="minimum length of each morph (s); short ones read as a cut or cross-fade")
     r.add_argument("--human-start", type=float, default=0.0, help="start of the human window (s)")
     r.add_argument("--duration", type=int, default=None, help="output length, 3-15 s")
     r.add_argument("--animal-start", type=float, default=0.0)
     r.add_argument("--resolution", choices=["360p", "720p", "1080p", "4k"], default="720p")
     r.add_argument("--aspect", choices=["auto", "16:9", "9:16"], default="auto")
+    r.add_argument("--fit", choices=["crop", "none"], default="crop",
+                   help="center-crop the human clip to the output aspect (16:9 / 9:16)")
     r.add_argument("--n-refs", type=int, default=3, help="reference frames per subject (<= 3)")
     r.add_argument("--analysis-model", default=gemini.ANALYSIS_MODEL)
     r.add_argument("--model", default=gemini.GENERATION_MODEL)
