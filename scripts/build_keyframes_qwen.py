@@ -122,6 +122,12 @@ FB_PROMPTS = {  # football: animal -> player only (k0 husky ... k4 half-face pla
         "whole head is visible. One head, one torso, a single body only. "),
 }
 FB_MIX = {0: 1.0, 1: 1.0, 2: 0.65, 3: 0.35, 4: 0.0}  # mask box: 1 = husky footprint, 0 = carrier box
+ROAD_K4_HALFFACE = ("Inside the masked area add exactly one creature caught halfway through transforming from a lion back "
+                    "into a running man in a black t-shirt and black shorts, upright running stride, side view, facing and "
+                    "moving to the {DIR}. The whole head is visible: a half-human, half-lion face in profile, a human face "
+                    "with a lion's broad muzzle and nose, tawny fur over the cheeks and brow, and a short close-cropped "
+                    "tawny ruff at the neck; no long mane and no long hair. His hands are still thick and furred. Human "
+                    "legs in running shoes mid-stride on the asphalt. One head, one torso, a single body only. ")
 SCENE = {"beach": (PROMPTS, KEEP), "road": (ROAD_PROMPTS, ROAD_KEEP), "football": (FB_PROMPTS, FB_KEEP)}
 
 
@@ -224,8 +230,9 @@ def cmd_gen(args):
     strengths = [float(x) for x in args.strengths.split(",")]
     for k in keys:
         f = idx[k]
-        prompt_k = K4_HALFFACE if (k == 4 and args.k4_style == "halfface" and args.scene == "beach") else prompts[k]
-        top_pad = args.top_pad or (K4_HALFFACE_TOP_PAD if prompt_k is K4_HALFFACE else 0)
+        halfface = {"beach": K4_HALFFACE, "road": ROAD_K4_HALFFACE}.get(args.scene)
+        prompt_k = halfface if (k == 4 and args.k4_style == "halfface" and halfface) else prompts[k]
+        top_pad = args.top_pad or (K4_HALFFACE_TOP_PAD if prompt_k is halfface else 0)
         if args.scene == "football":  # rounded box between the husky footprint and the carrier, never hull
             m = subject_mask(1, r1[f], lion[f], r2[f], FB_MIX[k], top_pad)
         else:
