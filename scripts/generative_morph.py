@@ -104,9 +104,14 @@ def cmd_run(args):
         sys.exit(f"{args.plan} was made for a {plan_duration(args.plan)}s clip but the human clip is "
                  f"now {dur}s (did the video or --duration change?). Re-run with --dry-run.")
 
+    stages = [int(x) for x in args.stages.split(",") if x.strip()] if args.stages else []
+    want = stages if args.strategy == "keyframes" and stages else [25, 50, 75]
+    if anat is not None and not anat.covers(want):
+        log(f"saved anatomy plan has stages {[st.percent for st in anat.stages]}, need {want}: re-planning")
+        anat = None
     if anat is None and not args.no_anatomy:
         log("planning morph anatomy")
-        anat = plan_anatomy(client, plan.human, plan.animal, args.analysis_model)
+        anat = plan_anatomy(client, plan.human, plan.animal, args.analysis_model, want)
         for st in anat.stages:
             log(f"  {st.percent}%: {st.description}")
 
@@ -145,7 +150,7 @@ def cmd_run(args):
     if args.strategy == "keyframes":
         if anat is None:
             sys.exit("--strategy keyframes needs the anatomy plan (drop --no-anatomy)")
-        keys = kf.schedule(tl, args.keyframes)
+        keys = kf.schedule(tl, stages)
         segs = kf.plan_segments(keys, plan.human, plan.animal, anat, args.segment_seconds)
         prompt = "\n\n".join(f"### {sg.start} -> {sg.end} ({sg.seconds}s)\n{sg.prompt}" for sg in segs)
     elif args.prompt_file:
@@ -296,8 +301,10 @@ def main():
                    help="keyframes = hybrid keyframe images + one interpolation per transition "
                         "(best anatomy); edit = one pass over the uploaded human clip; "
                         "reference = one pass from reference images only")
-    r.add_argument("--keyframes", type=int, choices=[4, 6], default=6,
-                   help="6 adds 50%% hybrid keyframes in each transition; 4 = human/animal only")
+    r.add_argument("--stages", default=",".join(str(p) for p in kf.DEFAULT_STAGES),
+                   help="hybrid keyframe percentages in each transition, e.g. 33,67 (default), "
+                        "25,50,75 (slower, smoother), 50, or '' for human/animal only. Each stage "
+                        "adds one >= 3 s segment per transition")
     r.add_argument("--image-model", default=kf.IMAGE_MODEL)
     r.add_argument("--segment-seconds", default="auto",
                    help="length of each generated transition segment, 3-10 or 'auto'")

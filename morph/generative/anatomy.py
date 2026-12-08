@@ -19,14 +19,14 @@ class PartMapping(BaseModel):
 
 
 class Stage(BaseModel):
-    percent: int = Field(description="25, 50 or 75")
+    percent: int = Field(description="how far human -> animal, in percent")
     description: str = Field(description="what the whole body looks like at this point, head to tail, "
                                          "including posture, which limbs touch the ground, proportions, skin/fur coverage")
 
 
 class MorphAnatomy(BaseModel):
     part_mapping: list[PartMapping]
-    stages: list[Stage] = Field(description="exactly three stages: 25, 50 and 75 percent human->animal")
+    stages: list[Stage] = Field(description="one entry per requested percentage, in increasing order")
     gait_handoff: str = Field(description="how the human's running stride continues into the animal's gait "
                                           "without a pause: lean, hand plant, which limb pairs move together")
     gait_return: str = Field(description="how the animal rises back onto two legs mid-stride")
@@ -34,6 +34,9 @@ class MorphAnatomy(BaseModel):
 
     def stage(self, pct: int) -> str:
         return min(self.stages, key=lambda s: abs(s.percent - pct)).description
+
+    def covers(self, percents, tol: int = 4) -> bool:
+        return all(any(abs(s.percent - p) <= tol for s in self.stages) for p in percents)
 
     def mapping_text(self) -> str:
         return "; ".join(f"{m.human_part} -> {m.animal_part}: {m.how_it_changes.rstrip('.')}"
@@ -53,18 +56,23 @@ and keeps bearing weight at every moment; no limb appears from nowhere or disapp
 foot posture (e.g. digitigrade: the heel lifts to become the hock and the animal stands on its \
 toes), shoulder blade position, ribcage depth, spine orientation, neck, skull and muzzle shape, \
 tail (if any, grown from the base of the spine), skin/fur/feathers.
-- Proportions change gradually and in order; describe the body at 25, 50 and 75 percent so an \
-artist could draw each stage. At 50 percent it should read as one coherent hybrid creature mid-stride, \
-not a human with an animal head, and not two overlapping bodies.
+- Proportions change gradually and evenly; describe the body at exactly these stages: {percents} \
+percent, so an artist could draw each one and consecutive stages are small, believable steps. Every \
+region (head and face included) progresses together; mid-way it reads as one coherent hybrid \
+creature mid-stride, never a human with a complete animal head, never two overlapping bodies. Say \
+at which stage the posture goes from upright to four legs, and make that change gradual (a deepening \
+forward lean, hands reaching toward the ground).
 - The stride never stops: describe how the person's arm and leg swing hands off into the animal's \
 limb sequence (which limbs move together) and, for the return, how it rises back onto two legs.
 - Be concrete and visual, not poetic. Keep each field under 90 words."""
 
 
-def plan_anatomy(client, human: HumanAnalysis, animal: AnimalAnalysis, model: str) -> MorphAnatomy:
+def plan_anatomy(client, human: HumanAnalysis, animal: AnimalAnalysis, model: str,
+                 percents=(25, 50, 75)) -> MorphAnatomy:
     from .gemini import _structured
     text = ANATOMY_INSTRUCTIONS.format(
         species=animal.species, person=human.subject_appearance, action=human.action,
         direction=human.direction_of_motion, camera=human.camera,
-        appearance=animal.appearance, gait=animal.gait)
+        appearance=animal.appearance, gait=animal.gait,
+        percents=", ".join(str(int(p)) for p in percents))
     return _structured(client, model, [text], MorphAnatomy)

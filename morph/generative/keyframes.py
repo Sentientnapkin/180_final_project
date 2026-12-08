@@ -3,10 +3,11 @@
 Instead of asking the video model to invent the whole transformation in one pass:
 
   1. Pick anchor times in the real human clip from the timeline.
-  2. Make a keyframe image at each anchor: the real frame (0 %), or that real frame edited by an
-     image model into the 50 % hybrid / the fully transformed animal, in the person's exact
-     position, scale and stride phase. You can inspect (or hand-replace) these before any video
-     is generated.
+  2. Make a keyframe image at each anchor (default stages 0, 33, 67, 100 % and back). The image
+     model builds them as a chain: each keyframe advances the previous one a small step (so fur,
+     torn clothing, face and size carry over), posed like the real frame at that moment; each
+     returning hybrid copies the forward hybrid of the same percentage. You can inspect (or
+     hand-replace) them before any video is generated.
   3. Generate every transition as its own short Omni interpolation (first image -> last image),
      with a prompt describing only that part of the anatomy change.
   4. Stitch: real footage [0, first anchor] + generated segments + real footage [last anchor, end].
@@ -36,26 +37,34 @@ class Keyframe:
     percent: int       # 0 = human, 100 = animal
     path: str = ""     # the keyframe image
     src: str = ""      # the real clip frame it was made from
+    returning: bool = False   # part of the animal -> human transition
 
     @property
     def real(self) -> bool:
         return self.percent == 0
 
 
-def schedule(tl: Timeline, n: int = 6) -> list[Keyframe]:
-    """Anchor keyframes on the timeline. n=6 adds 50 % hybrids; n=4 uses only human/animal."""
-    if n == 4:
-        spec = [("k0_human", tl.morph_in, 0), ("k1_animal", tl.full_animal, 100),
-                ("k2_animal", tl.morph_out, 100), ("k3_human", tl.full_human, 0)]
-    elif n == 6:
-        spec = [("k0_human", tl.morph_in, 0),
-                ("k1_hybrid50", (tl.morph_in + tl.full_animal) / 2, 50),
-                ("k2_animal", tl.full_animal, 100), ("k3_animal", tl.morph_out, 100),
-                ("k4_hybrid50", (tl.morph_out + tl.full_human) / 2, 50),
-                ("k5_human", tl.full_human, 0)]
-    else:
-        raise ValueError("n must be 4 or 6")
-    return [Keyframe(nm, round(t, 3), p) for nm, t, p in spec]
+DEFAULT_STAGES = (33, 67)
+
+
+def schedule(tl: Timeline, stages=DEFAULT_STAGES) -> list[Keyframe]:
+    """Keyframes for human -> stages... -> animal, animal -> ...stages -> human.
+
+    Anchor times are spread evenly over each transition window of the timeline, so every
+    keyframe follows the real frame (stride phase, position) at a matching moment.
+    """
+    stages = sorted(int(p) for p in stages if 0 < int(p) < 100)
+    fwd = [0, *stages, 100]
+    keys = []
+    for p in fwd:
+        t = tl.morph_in + (tl.full_animal - tl.morph_in) * p / 100
+        keys.append(Keyframe(f"k{len(keys):02d}_{'human' if p == 0 else 'animal' if p == 100 else f'in{p}'}",
+                             round(t, 3), p))
+    for p in reversed(fwd):
+        t = tl.morph_out + (tl.full_human - tl.morph_out) * (100 - p) / 100
+        keys.append(Keyframe(f"k{len(keys):02d}_{'human' if p == 0 else 'animal' if p == 100 else f'out{p}'}",
+                             round(t, 3), p, returning=True))
+    return keys
 
 
 # --------------------------------------------------------------------------- images
@@ -87,52 +96,66 @@ def match_size(path: str, like: str) -> str:
     return path
 
 
-KEEP = ("Keep everything else from image 1 exactly: background, horizon line, lighting direction, "
-        "colour grade, camera angle, framing and motion blur. Photorealistic photograph, not "
-        "illustration. Exactly one creature in the frame.")
+KEEP = ("Keep the background, horizon line, lighting direction, colour grade, camera angle and "
+        "framing of image 1 exactly. Photorealistic photograph, not illustration. Exactly one "
+        "creature in the frame.")
+
+POSE = ("Image 1 is the real video frame at this moment: place the creature where the person is in "
+        "image 1, feet on the same ground line, continuing the stride phase of the person's legs "
+        "and arms (the person's forward arm becomes the forward foreleg, the forward leg the "
+        "forward hind leg). SCALE comes from image 1, not image 2: the camera may have zoomed or "
+        "moved since image 2, so size the creature to match how large the person appears in "
+        "image 1 relative to the background (same height above the ground as the person's body "
+        "reaches, allowing for the lower four-legged posture).")
 
 
-def animal_keyframe_prompt(h: HumanAnalysis, a: AnimalAnalysis, anat: MorphAnatomy,
-                           identity_from_keyframe: bool) -> str:
+def forward_step_prompt(h: HumanAnalysis, a: AnimalAnalysis, anat: MorphAnatomy, pct: int,
+                        prev_pct: int) -> str:
+    """Advance the previous keyframe (image 2) one step toward the animal."""
     h, a = _clean(h, a)
-    who = ("the same individual animal as image 2 (identical mane, coat and markings); the "
-           "remaining images are extra references for it" if identity_from_keyframe else
-           f"the {a.species} shown in the other images (match its coat, mane and markings)")
-    return (f"Image 1 is a frame from a video of a person who {h.action}. Show the moment after "
-            f"they have fully transformed: replace the person with {who}. Place it exactly "
-            f"where the person is, at a matching scale, its feet on the same ground line, "
-            f"facing and moving {h.direction_of_motion}, mid-stride in a {a.gait}. Its legs "
-            f"continue the stride phase of the person's legs and arms: the person's forward "
-            f"arm becomes the forward foreleg, the person's forward leg the forward hind leg. "
-            f"{KEEP}")
+    prev = "the person, not yet transformed" if prev_pct == 0 else f"the person {prev_pct}% transformed into {_a(a.species)}"
+    if pct == 100:
+        goal = (f"Finish the transformation: show the same creature as a complete {a.species} "
+                f"(coat, mane and markings as in the remaining reference images), running in a "
+                f"{a.gait}. No clothing or human feature remains.")
+    else:
+        goal = (f"Advance it one small, even step to {pct}% transformed: {anat.stage(pct)} "
+                f"Anatomical correspondence: {anat.mapping_text()}. Every region, head and face "
+                f"included, moves forward by about the same amount; at {pct}% the face is a "
+                f"{pct}% blend of the person's face and the {a.species}'s, NOT a complete "
+                f"{a.species} head on a hybrid body. Avoid: {'; '.join(anat.avoid)}.")
+    return (f"Image 2 shows {prev}. {goal} Continuity with image 2 is essential: keep everything "
+            f"already established there (the same fur colour and pattern, the same tears in the "
+            f"same clothing, the same face and body proportions) and only push it further; "
+            f"nothing that has already changed reverts. {POSE} {KEEP}")
 
 
-def hybrid_keyframe_prompt(h: HumanAnalysis, a: AnimalAnalysis, anat: MorphAnatomy, pct: int,
-                           returning: bool) -> str:
+def return_step_prompt(h: HumanAnalysis, a: AnimalAnalysis, anat: MorphAnatomy, pct: int,
+                       prev_pct: int, template: Keyframe | None) -> str:
+    """Step back toward the human, matching the forward keyframe at the same percentage."""
     h, a = _clean(h, a)
-    direction = ("transforming back from the animal into the person" if returning
-                 else "transforming from the person into the animal")
-    avoid = "; ".join(anat.avoid)
-    return (f"Image 1 is a frame from a video of a person ({h.subject_appearance}) who "
-            f"{h.action}. Image 2 shows the same moment with the person fully turned into "
-            f"{_a(a.species)}; the other images are references of that {a.species}. Edit image "
-            f"1 to show the person {direction}, exactly {pct}% of the way: {anat.stage(pct)} "
-            f"Anatomical correspondence: {anat.mapping_text()}. It is ONE coherent creature in "
-            f"mid-stride, every limb attached and bearing weight. Every region is about {pct}% "
-            f"transformed, the head and face included: a {pct}% blend of the person's face and "
-            f"the {a.species}'s (partly formed muzzle, the person's eyes and brow still "
-            f"recognisable, ears partway up the skull, mane only beginning), NOT a complete "
-            f"{a.species} head on a hybrid body. Keep the person's position, "
-            f"scale and stride phase from image 1 and the colours of the person's clothing "
-            f"fading into the {a.species}'s coat. Avoid: {avoid}. {KEEP}")
+    if pct == 100:
+        return (f"Image 2 is the {a.species} a few seconds earlier. Show the same individual "
+                f"animal (identical mane, coat and markings and proportions), running in a "
+                f"{a.gait}. {POSE} {KEEP}")
+    return (f"Image 2 shows the creature a moment ago, {prev_pct}% {a.species}. It is now "
+            f"transforming back into the person ({h.subject_appearance}). Image 3 shows exactly "
+            f"what this creature looked like at {pct}% during its forward transformation: match "
+            f"image 3's appearance precisely (the same face, fur coverage, proportions and torn "
+            f"clothing). Stage description: {anat.stage(pct)} "
+            f"It is one coherent creature, every limb attached and bearing weight. {POSE} {KEEP}")
 
 
 def make_keyframes(client, keys: list[Keyframe], human_clip: str, animal_refs: list[str],
                    h: HumanAnalysis, a: AnimalAnalysis, anat: MorphAnatomy, out_dir: str,
                    aspect_ratio: str, model: str = IMAGE_MODEL, reuse: bool = False,
                    log=print) -> list[Keyframe]:
-    """Fill in keyframe images. Real frames first, then animals, then hybrids (which need the
-    animal keyframe of the same transition as their target)."""
+    """Generate keyframes as a chain, each one a small step from the previous one.
+
+    Forward: human -> s1 -> s2 -> animal, each made from (real frame for pose, previous keyframe
+    for appearance, animal refs). Return: the second animal from the first; each returning
+    hybrid copies the forward hybrid of the same percentage, in the new pose.
+    """
     from .media import extract_frames
     os.makedirs(out_dir, exist_ok=True)
     real_dir = os.path.join(out_dir, "source_frames")
@@ -149,70 +172,72 @@ def make_keyframes(client, keys: list[Keyframe], human_clip: str, animal_refs: l
                 return p
         return None
 
-    first_animal = None
-    for k in [k for k in keys if k.percent == 100]:
+    forward = {k.percent: k for k in keys if not k.returning}
+    prev = keys[0]
+    for k in keys[1:]:
+        if k.real:                      # the final real human frame
+            prev = k
+            continue
         if reuse and existing(k):
             k.path = existing(k)
             log(f"  reusing {os.path.basename(k.path)}")
+            prev = k
+            continue
+        if not k.returning:
+            prompt = forward_step_prompt(h, a, anat, k.percent, prev.percent)
+            images = [k.src, prev.path, *animal_refs[:2]]
         else:
-            refs = animal_refs if first_animal is None else [first_animal.path, *animal_refs[:2]]
-            log(f"  generating {k.name} (animal)")
-            k.path = match_size(generate_image(
-                client, animal_keyframe_prompt(h, a, anat, first_animal is not None),
-                [k.src, *refs], os.path.join(out_dir, f"{k.name}.png"), aspect_ratio,
-                model=model), k.src)
-        first_animal = first_animal or k
-
-    for i, k in enumerate(keys):
-        if not 0 < k.percent < 100:
-            continue
-        if reuse and existing(k):
-            k.path = existing(k)
-            log(f"  reusing {os.path.basename(k.path)}")
-            continue
-        returning = any(kk.percent == 100 for kk in keys[:i])
-        # the animal keyframe of this transition: the next one going in, the previous coming back
-        target = (next(kk for kk in reversed(keys[:i]) if kk.percent == 100) if returning
-                  else next(kk for kk in keys[i:] if kk.percent == 100))
-        log(f"  generating {k.name} ({k.percent}% {'back to human' if returning else 'to animal'})")
-        k.path = match_size(generate_image(
-            client, hybrid_keyframe_prompt(h, a, anat, k.percent, returning),
-            [k.src, target.path, *animal_refs[:2]], os.path.join(out_dir, f"{k.name}.png"),
-            aspect_ratio, model=model), k.src)
+            template = forward.get(k.percent)
+            prompt = return_step_prompt(h, a, anat, k.percent, prev.percent, template)
+            images = [k.src, prev.path] + ([template.path] if k.percent < 100 else animal_refs[:1])
+        log(f"  generating {k.name} ({k.percent}%{' returning' if k.returning else ''})")
+        k.path = match_size(generate_image(client, prompt, images,
+                                           os.path.join(out_dir, f"{k.name}.png"),
+                                           aspect_ratio, model=model), k.src)
+        prev = k
     return keys
 
 
 # --------------------------------------------------------------------------- segments
+PACING = ("The change progresses steadily and evenly across the entire shot: it is already "
+          "visibly under way in the first second and still continuing in the last, never holding "
+          "still and then jumping at the end. Any change in the subject's size follows the "
+          "camera's zoom smoothly; the body never suddenly grows or shrinks.")
+
+
+def _state(k: Keyframe, a: AnimalAnalysis, anat: MorphAnatomy, which: str) -> str:
+    if k.percent == 0:
+        return f"the {which} image: the person, fully human"
+    if k.percent == 100:
+        return f"the {which} image: fully the {a.species}"
+    return f"the {which} image: {k.percent}% transformed ({anat.stage(k.percent)})"
+
+
 def segment_prompt(k0: Keyframe, k1: Keyframe, seconds: int, h: HumanAnalysis, a: AnimalAnalysis,
                    anat: MorphAnatomy) -> str:
     h, a = _clean(h, a)
-    p0, p1 = k0.percent, k1.percent
     sp = a.species
     head = (f"A continuous {seconds}-second shot that starts exactly on the first image and ends "
             f"exactly on the second image. Camera: {h.camera}. The subject keeps moving "
             f"{h.direction_of_motion} at a steady running pace the whole time and never stops "
             f"or turns.")
-    if p0 == p1 == 100:
+    if k0.percent == k1.percent == 100:
         body = (f"The subject is the {sp} throughout ({a.appearance}), running the way "
                 f"{_a(sp)} does: {a.gait}. Same individual animal in both images.")
-    elif p1 > p0:  # toward the animal
-        stages = [s for s in (25, 50, 75) if p0 < s < p1]
-        path = " Then: ".join(anat.stage(s) for s in stages)
-        end = f"fully the {sp} of the second image" if p1 == 100 else f"the {p1}% hybrid of the second image"
-        start = "fully human" if p0 == 0 else f"the {p0}% hybrid of the first image"
-        body = (f"Over the shot the body physically transforms, mid-stride, from {start} into "
-                f"{end}. {path} Joint by joint: {anat.mapping_text()}. Stride hand-off: "
-                f"{anat.gait_handoff}")
-    else:          # back toward the human
-        stages = [s for s in (75, 50, 25) if p1 < s < p0]
-        path = " Then: ".join(anat.stage(s) for s in stages)
-        end = "the original person of the second image, fully human" if p1 == 0 else \
-            f"the {p1}% hybrid of the second image"
-        start = f"the {sp}" if p0 == 100 else f"the {p0}% hybrid of the first image"
-        body = (f"Over the shot the body physically transforms back, mid-stride, from {start} "
-                f"into {end}, reversing the transformation. {path} Joint by joint, in reverse: "
-                f"{anat.mapping_text()}. Rising: {anat.gait_return}")
-    return f"{head} {body} {STYLE}"
+        return f"{head} {body} {STYLE}"
+    back = k1.percent < k0.percent
+    lo, hi = sorted((k0.percent, k1.percent))
+    between = [s.description for s in sorted(anat.stages, key=lambda s: s.percent, reverse=back)
+               if lo < s.percent < hi]
+    via = f" On the way it passes through: {' Then: '.join(between)}" if between else ""
+    crosses_posture = lo < 50 <= hi
+    gait = (f" Stride: {anat.gait_return if back else anat.gait_handoff}" if crosses_posture
+            or lo == 0 or hi == 100 else "")
+    body = (f"Over the shot the body physically transforms {'back ' if back else ''}mid-stride from "
+            f"{_state(k0, a, anat, 'first')} into {_state(k1, a, anat, 'second')}.{via} "
+            f"{'In reverse, joint by joint' if back else 'Joint by joint'}: {anat.mapping_text()}."
+            f"{gait}")
+    return f"{head} {body} {PACING} {STYLE}"
 
 
 def segment_seconds(k0: Keyframe, k1: Keyframe, mode: str | int) -> int:
@@ -293,7 +318,7 @@ def stitch(human_clip: str, keys: list[Keyframe], segs: list[Segment], dst: str,
 
 
 def contact_sheet(keys: list[Keyframe], dst: str, height: int = 240) -> str:
-    """Keyframes side by side (in two rows if there are 6) for quick review."""
+    """Keyframes side by side (forward / return rows) for quick review."""
     import cv2
     import numpy as np
     tiles = []
@@ -305,7 +330,8 @@ def contact_sheet(keys: list[Keyframe], dst: str, height: int = 240) -> str:
         tiles.append(im)
     w = max(t.shape[1] for t in tiles)
     tiles = [cv2.copyMakeBorder(t, 0, 0, 0, w - t.shape[1], cv2.BORDER_CONSTANT) for t in tiles]
-    per_row = 3 if len(tiles) > 4 else len(tiles)
+    # forward transition on the first row, return transition on the second
+    per_row = len(tiles) // 2 if len(tiles) % 2 == 0 and len(tiles) > 4 else len(tiles)
     rows = [np.hstack(tiles[i:i + per_row] + [np.zeros_like(tiles[0])] * (per_row - len(tiles[i:i + per_row])))
             for i in range(0, len(tiles), per_row)]
     cv2.imwrite(dst, np.vstack(rows))

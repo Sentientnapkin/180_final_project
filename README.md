@@ -78,10 +78,11 @@ animal.mp4 ┘   appearance, gait, setting, timing  └─ timecoded prompt [0-2
   * what the body looks like at 25 / 50 / 75 %;
   * how the running stride hands off to the animal's gait, and how it rises back onto two legs.
 * **`--strategy keyframes` (default)** (`morph/generative/keyframes.py`):
-  1. An image model (`gemini-nano-banana-2.1`) edits real frames of the clip into 50 % hybrid and full-animal keyframes, in the person's exact position, scale and stride phase.
-  2. Each transition (human → 50 % → animal → animal → 50 % → human) is generated as its own Omni first-image → last-image interpolation, with a prompt for only that part of the anatomy change.
-  3. The result is stitched between the real footage before and after. The end anchors are real frames, so the joins match.
-  4. `--stop-after keyframes` lets you review `keyframes/sheet.jpg` before paying for video. To redo one keyframe, delete it and re-run with `--reuse-keyframes`.
+  1. **Keyframes:** an image model (`gemini-nano-banana-2.1`) makes one image per stage: human → 33 % → 67 % → animal → animal → 67 % → 33 % → human (`--stages`, e.g. `25,50,75` for slower and smoother).
+  2. **Chained:** each keyframe advances the previous one a small step (fur, torn clothing, face and proportions carry over). It's posed and sized like the real frame at that moment, so it follows the person's stride and the camera's zoom. Each returning hybrid copies the forward hybrid of the same percentage.
+  3. **Segments:** each pair of neighbouring keyframes becomes one Omni first-image → last-image interpolation (≥ 3 s). Its prompt asks for an even change across the whole segment (no hold-then-pop).
+  4. **Stitch:** the segments go between the real footage before and after. The end anchors are real frames, so the joins match.
+  5. **Review first:** `--stop-after keyframes` lets you check `keyframes/sheet.jpg` (top row morph-in, bottom row morph-back) before paying for video. To redo one keyframe, delete it and re-run with `--reuse-keyframes`. Keyframes after it in the chain should be deleted too.
 * **`--strategy edit`**: one Omni pass edits the whole uploaded clip (≤ 15 s), guided by the animal frames and a timecoded prompt that includes the anatomy plan. It's cheaper but gives less control, and transitions tend to come out as pasted heads or cross-fades. `--strategy reference` generates the whole shot from reference images.
 * **Framing**: the generators only output 16:9 or 9:16, so the human clip is center-cropped to that first (`--fit crop`). Otherwise keyframes get reframed and the joins don't line up.
 * **Why not two videos straight into the generator?** Omni doesn't support reasoning over multiple input videos in one request. So the animal video goes in through the VLM's description and the reference frames.

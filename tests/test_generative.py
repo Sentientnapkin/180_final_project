@@ -195,52 +195,83 @@ def test_min_transition_widens_short_morphs():
 
 
 def test_schedule_and_segment_prompts():
-    tl = make_timeline(10, HUMAN)
-    keys = kf.schedule(tl, 6)
-    assert [k.percent for k in keys] == [0, 50, 100, 100, 50, 0]
-    assert [k.time for k in keys] == [2.0, 3.0, 4.0, 7.0, 8.0, 9.0]
+    tl = make_timeline(10, HUMAN)                       # 2, 4, 7, 9
+    keys = kf.schedule(tl, (33, 67))
+    assert [k.percent for k in keys] == [0, 33, 67, 100, 100, 67, 33, 0]
+    assert [k.returning for k in keys] == [False] * 4 + [True] * 4
+    assert keys[0].time == 2.0 and keys[3].time == 4.0 and keys[4].time == 7.0 and keys[7].time == 9.0
+    assert all(a.time <= b.time for a, b in zip(keys, keys[1:]))
+    assert len({k.name for k in keys}) == 8
     segs = kf.plan_segments(keys, HUMAN, ANIMAL, ANAT)
-    assert len(segs) == 5 and all(3 <= s.seconds <= 10 for s in segs)
-    p_in1, p_in2, p_lion, p_out1, p_out2 = (s.prompt for s in segs)
-    assert "S25." in p_in1 and "S50." not in p_in1 and "HANDOFF." in p_in1
-    assert "S75." in p_in2 and "S25." not in p_in2
-    assert "grey wolf throughout" in p_lion and "S50." not in p_lion
-    assert "S75." in p_out1 and "RETURN." in p_out1 and "back" in p_out1
-    assert "S25." in p_out2 and "fully human" in p_out2
-    assert kf.segment_seconds(keys[2], keys[3], "auto") == 3
-    assert len(kf.schedule(tl, 4)) == 4
+    assert len(segs) == 7 and all(3 <= s.seconds <= 10 for s in segs)
+    p = [s.prompt for s in segs]
+    assert "fully human" in p[0] and "33% transformed" in p[0] and "HANDOFF." in p[0]
+    assert "67% transformed" in p[1] and "steadily and evenly" in p[1]
+    assert "grey wolf throughout" in p[3] and "steadily" not in p[3]
+    assert "back" in p[4] and "RETURN." in p[5] and "fully human" in p[6]
+    four = kf.schedule(tl, ())
+    assert [k.percent for k in four] == [0, 100, 100, 0]
+    p0 = kf.plan_segments(four, HUMAN, ANIMAL, ANAT)[0].prompt
+    assert "S25." in p0 and "S50." in p0 and "S75." in p0      # passes through every stage
 
 
-def test_make_keyframes_order_and_inputs():
-    """Animals are generated before hybrids, and each hybrid gets its own transition's animal."""
+def test_make_keyframes_chain():
+    """Each keyframe is a step from the previous one; returning hybrids copy the forward ones."""
     with tempfile.TemporaryDirectory() as d:
         clip = os.path.join(d, "h.mp4")
         _make_video(clip, seconds=10)
         ref = os.path.join(d, "ref.jpg")
         cv2.imwrite(ref, np.zeros((8, 8, 3), np.uint8))
-        _, png = cv2.imencode(".png", np.zeros((12, 16, 3), np.uint8))   # same 4:3 as the clip
         calls = []
 
         def create(**body):
             calls.append(body)
-            return SimpleNamespace(output_image=SimpleNamespace(data=base64.b64encode(png.tobytes()).decode()))
+            # each output is distinct so we can trace which keyframe was fed where
+            im = np.full((12, 16, 3), len(calls) * 20, np.uint8)
+            return SimpleNamespace(output_image=SimpleNamespace(
+                data=base64.b64encode(cv2.imencode(".png", im)[1].tobytes()).decode()))
         client = SimpleNamespace(interactions=SimpleNamespace(create=create))
-        keys = kf.make_keyframes(client, kf.schedule(make_timeline(10, HUMAN), 6), clip, [ref],
-                                 HUMAN, ANIMAL, ANAT, os.path.join(d, "kf"), "16:9", log=lambda m: None)
+        keys = kf.make_keyframes(client, kf.schedule(make_timeline(10, HUMAN), (33, 67)), clip,
+                                 [ref], HUMAN, ANIMAL, ANAT, os.path.join(d, "kf"), "16:9",
+                                 log=lambda m: None)
         assert all(os.path.exists(k.path) for k in keys)
-        assert len(calls) == 4                                   # 2 animals + 2 hybrids
-        prompts = [c["input"][0]["text"] for c in calls]
-        assert "fully transformed" in prompts[0] and "same individual animal" in prompts[1]
-        assert "50% of the way" in prompts[2] and "from the person into" in prompts[2]
-        assert "back from the animal" in prompts[3]
-        assert calls[0]["response_format"]["type"] == "image"
-        # each hybrid's 2nd image is the animal keyframe of its own transition
+        assert len(calls) == 6                                   # 33, 67, 100, 100, 67, 33
+        txt = [c["input"][0]["text"] for c in calls]
+        assert "not yet transformed" in txt[0] and "33% transformed" in txt[0]
+        assert "33% transformed into" in txt[1] and "67%" in txt[1]
+        assert "complete grey wolf" in txt[2]
+        assert "same individual" in txt[3]
+        assert "transforming back" in txt[4] and "at 67%" in txt[4]
+        assert "at 33%" in txt[5]
         by = {k.name: k for k in keys}
-        img = lambda c, i: base64.b64decode(c["input"][1 + i]["data"])  # noqa: E731
-        assert img(calls[2], 1) == open(by["k2_animal"].path, "rb").read()
-        assert img(calls[3], 1) == open(by["k3_animal"].path, "rb").read()
+        img = lambda i, j: base64.b64decode(calls[i]["input"][1 + j]["data"])  # noqa: E731
+        raw = lambda name: open(by[name].path, "rb").read()  # noqa: E731
+        # image 2 is always the previous keyframe in the chain
+        chain = [k.name for k in keys]
+        for i in range(6):
+            assert img(i, 1) == raw(chain[i]), i
+        # returning hybrids get the forward hybrid of the same percentage as image 3
+        assert img(4, 2) == raw("k02_in67") and img(5, 2) == raw("k01_in33")
+        assert cv2.imread(by["k03_animal"].path).shape[:2] == (120, 160)   # resized to source
         kf.contact_sheet(keys, os.path.join(d, "sheet.jpg"))
-        assert cv2.imread(by["k2_animal"].path).shape[:2] == (120, 160)   # resized to source
+
+
+def test_stitch_lengths():
+    with tempfile.TemporaryDirectory() as d:
+        clip = os.path.join(d, "h.mp4")
+        _make_video(clip, seconds=10, fps=24)
+        keys = kf.schedule(make_timeline(10, HUMAN), ())         # anchors 2, 4, 7, 9 s
+        segs = []
+        for i in range(3):
+            v = os.path.join(d, f"s{i}.mp4")
+            _make_video(v, seconds=3, fps=24)
+            segs.append(kf.Segment("a", "b", 3, "", video=v))
+        out = kf.stitch(clip, keys, segs, os.path.join(d, "out.mp4"), (320, 180), 24, 10)
+        info = probe(out)
+        # 2 s head + 3 x (3 s - 1 frame) + (1 s tail - 1 frame)
+        expected = 2 + 3 * (3 - 1 / 24) + (1 - 1 / 24)
+        assert abs(info.duration - expected) < 0.15, info.duration
+        assert (info.width, info.height) == (320, 180)
 
 
 def test_trim_crops_wide_clip_to_16_9():
@@ -253,24 +284,6 @@ def test_trim_crops_wide_clip_to_16_9():
         out = trim_video(src, os.path.join(d, "c.mp4"), crop_aspect="16:9")
         i = probe(out)
         assert abs(i.width / i.height - 16 / 9) < 0.01, (i.width, i.height)
-
-
-def test_stitch_lengths():
-    with tempfile.TemporaryDirectory() as d:
-        clip = os.path.join(d, "h.mp4")
-        _make_video(clip, seconds=10, fps=24)
-        keys = kf.schedule(make_timeline(10, HUMAN), 4)          # anchors 2, 4, 7, 9 s
-        segs = []
-        for i in range(3):
-            v = os.path.join(d, f"s{i}.mp4")
-            _make_video(v, seconds=3, fps=24)
-            segs.append(kf.Segment("a", "b", 3, "", video=v))
-        out = kf.stitch(clip, keys, segs, os.path.join(d, "out.mp4"), (320, 180), 24, 10)
-        info = probe(out)
-        # 2 s head + 3 x (3 s - 1 frame) + (1 s tail - 1 frame)
-        expected = 2 + 3 * (3 - 1 / 24) + (1 - 1 / 24)
-        assert abs(info.duration - expected) < 0.15, info.duration
-        assert (info.width, info.height) == (320, 180)
 
 
 if __name__ == "__main__":
