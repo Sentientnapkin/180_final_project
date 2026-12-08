@@ -13,6 +13,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from morph.stage1 import load_masks, read_video, write_video
+from morph.stage3.layers import load_animal_rgba
 from morph_study_bundle import write_npz
 from morph_study_contract import FPS, FRAMES, HEIGHT, WIDTH
 
@@ -39,6 +40,20 @@ def aligned_mask(path, indices, count):
     return resize_frames(frames, indices, is_mask=True).astype(bool)
 
 
+def check_anchor_channels(anchor, animal_mask, reference):
+    """Fail if the anchor's animal pixels match the reference better with red and blue swapped."""
+    rgba = load_animal_rgba(str(reference))
+    expected = rgba[rgba[..., 3] > 127][:, :3].astype(np.float64).mean(0)
+    observed = anchor[animal_mask].astype(np.float64).mean(0)
+    direct = np.abs(observed - expected).sum()
+    swapped = np.abs(observed[::-1] - expected).sum()
+    if swapped < direct:
+        raise ValueError(
+            f"anchor animal pixels look BGR (mean RGB {observed.round(1).tolist()} vs reference "
+            f"{expected.round(1).tolist()}); rebuild the anchor with scripts/build_anchor_clip.py"
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", required=True)
@@ -48,6 +63,8 @@ def main():
     parser.add_argument("--anchor_masks", required=True, type=Path, help="Aligned per-frame animal masks.")
     parser.add_argument("--geodesic", type=Path, help="Optional aligned Stage 5 baseline to resample.")
     parser.add_argument("--geodesic_alpha", type=Path, help="Optional aligned Stage 4 alpha_xt.npy.")
+    parser.add_argument("--anchor_reference", type=Path,
+                        help="Optional RGBA cutout used to check the anchor's channel order.")
     parser.add_argument("--animal", required=True)
     parser.add_argument("--prompt", required=True)
     args = parser.parse_args()
@@ -95,11 +112,14 @@ def main():
             cv2.resize(alpha[index].astype(np.float32), (WIDTH, HEIGHT), interpolation=cv2.INTER_LINEAR)
             for index in indices
         ]).astype(np.float16)
+    anchor = aligned_video(args.anchor, indices, count)
+    if args.anchor_reference:
+        check_anchor_channels(anchor, animal_mask, args.anchor_reference)
     output = Path(__file__).resolve().parents[1] / "data" / "study" / args.task / "task.npz"
     write_npz(
         output,
         source=resized_source,
-        anchor=aligned_video(args.anchor, indices, count),
+        anchor=anchor,
         clean_plate=clean_plate,
         background=background,
         prompt=args.prompt,

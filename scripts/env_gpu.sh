@@ -12,6 +12,15 @@ export CUDA_VISIBLE_DEVICES="$GPU_ID"
 export WORK_ROOT="${WORK_ROOT:-/data/backups/rganapa/Sebastian}"
 export ARCHIVE_ROOT=/mnt/archive/morph-study-180-project
 export RT="$ARCHIVE_ROOT/runtime/bin/python"
+# Package resolution for $RT: the archive venv was created with include-system-site-packages = true
+# on top of the vjepa2 conda env. diffusers 0.41.0 / torch 2.14.1 / huggingface_hub 1.33.0 live in the
+# venv, but transformers 5.5.3 / accelerate 1.13.0 / tokenizers 0.22.2 were never installed into it and
+# resolve from $RT_BASE_SITE. That is what the formal study ran with (requirements-study.txt pins
+# transformers==5.5.3), so the base env stays on sys.path on purpose. Only stray sources are cut:
+# PYTHONPATH and the per-user site dir (~/.local/... holds an unrelated wasmtime).
+export RT_BASE_SITE=/home/rganapa/miniforge3/envs/vjepa2/lib/python3.10/site-packages
+unset PYTHONPATH PYTHONHOME
+export PYTHONNOUSERSITE=1
 export HF_HOME="$ARCHIVE_ROOT/hf"
 export HF_HUB_OFFLINE=1
 export OMP_NUM_THREADS=4
