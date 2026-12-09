@@ -19,6 +19,9 @@ Write-ups and figures only. Videos and the full working data (36 GB) stay on the
   - The recalibration moves LPIPS-T from 0.20 to 0.21, keeps FAR at 0/29 and raises TPR from 2/9 to 4/9.
   - Results are re-scored under both the strict and the recalibrated schema.
 
+## next_gen/
+- `README.md`: the Next-Gen Morph Optimizations index (branch exp/next-gen-opt). Its verdict table covers WS-A to WS-E, Eval v2 and Phase 4 and ends with a merge recommendation. Details are in `MECHANISMS.md`, `ALGORITHMS.md`, `EVAL_V2.md` and `INTERACTIVE_SPEED.md`.
+
 ## reports/
 - `PROGRESS_REPORT_2026-12-08.md`: the overall progress report. `GEMINI_USAGE.md`: the paid-API usage ledger.
 
