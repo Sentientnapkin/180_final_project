@@ -10,9 +10,16 @@ Write-ups and figures only. Videos and the full working data (36 GB) stay on the
 ## eval/
 - `EVAL_FRAMEWORK_REPORT.md`: the method-independent evaluation framework (metrics, regions, timing, pass schema, rater app).
 - `EXP1_STRESS_TEST.md` + `fig1_metric_stress_matrix.png`: which metrics catch which failure modes, over 34 blinded clips. Only the single-body check catches riders and cross-dissolves, CLIP misses head-only morphs, and the VLM judge is position-biased.
-- `BASELINE_COMPARISON.md`: ours vs. baselines from existing scores (baselines 0/18 pass; our final beach pipeline 2/4). Small sample; see the caveats in the file.
+- `BASELINE_COMPARISON.md`: early re-cut of the Exp 1 scores (biased sample). **Superseded by `FAIR_BASELINES.md`.**
+- `FAIR_BASELINES.md` + `fig_fair_failure_modes.png` + `fig_fair_qualitative_{beach,cal,tex}.jpg`: matched-conditioning baselines B0–B5 on beach, cal and tex, seeds 0–3, in three views (single sample, best of 4, equal wall-clock).
+  - Only ours (B5) passes: beach 3/4, 7/16 over 16 seeds.
+  - Ours vs B3 (vanilla VACE + our keyframes): the keys alone do not explain the gain.
+- `FOOTBALL_FINALS.md` + `fig_football_finals_strips.png` + `fig_beach720_audit_strip.png`: method-independent scores of the 4 football finals (0/4 strict) and the beach 720p seed audit.
+- `CALIBRATION_AND_HUMAN_PROTOCOL.md` + `fig_threshold_roc.png`: pass-schema recalibration and the blinded human rating deck protocol.
+  - The recalibration moves LPIPS-T from 0.20 to 0.21, keeps FAR at 0/29 and raises TPR from 2/9 to 4/9.
+  - Results are re-scored under both the strict and the recalibrated schema.
 
 ## reports/
 - `PROGRESS_REPORT_2026-12-08.md`: the overall progress report. `GEMINI_USAGE.md`: the paid-API usage ledger.
 
-Code: `scripts/speed/` (this branch) and `scripts/eval_bench/` (branch `exp/eval-framework`).
+Code: `scripts/speed/` and `scripts/eval_bench/` (merged into this branch).

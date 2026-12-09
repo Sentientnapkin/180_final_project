@@ -53,6 +53,17 @@ def football_finals():
              "task": s, "desc": f"football final {s} 720p"} for s in ("uw", "tex", "psu", "cal")]
 
 
+def _norm(best):
+    """best_of_4 entries may be an mp4 path or {"mp4": path, "score": score-json path}."""
+    out, scores = {}, {}
+    for task, arms in best.items():
+        for arm, v in arms.items():
+            out.setdefault(task, {})[arm] = v["mp4"] if isinstance(v, dict) else v
+            if isinstance(v, dict) and v.get("score"):
+                scores[f"{task}_{arm}_best4"] = v["score"]
+    return out, scores
+
+
 def step2_items(best):
     a, pairs = [], []
     for task in ("beach", "cal"):
@@ -114,7 +125,7 @@ def metric_rows(key):
 
 
 def build(best=None, seed=180):
-    best = best or {}
+    best, s2scores = _norm(best or {})
     a_items = exp1_anchors() + football_finals()
     s2a, s2pairs = step2_items(best)
     a_items += s2a
@@ -126,6 +137,9 @@ def build(best=None, seed=180):
                 pair_clips.append({"src": "step2", "ref": ref, "tag": arm, "path": p, "task": task,
                                    "desc": f"Step 2 {arm} best-of-4 on {task} (Part B only)", "part_b_only": True})
     allc = a_items + pair_clips
+    for c in allc:
+        if c["ref"] in s2scores:
+            c["score"] = s2scores[c["ref"]]
     for c in allc:
         if not Path(c["path"]).exists():
             raise FileNotFoundError(c["path"])
