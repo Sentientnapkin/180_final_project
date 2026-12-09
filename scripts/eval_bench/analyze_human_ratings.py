@@ -131,6 +131,11 @@ def main():
         vb.update({f"{x['B']}|{x['A']}": {"consistent_A": "consistent_B", "consistent_B": "consistent_A"}.get(x["bucket"], x["bucket"])
                    for x in json.loads(vlm.read_text())["pairs"]})
         res["kappa_human_vs_vlm"] = {n: cohen_kappa([v[k] for k in v if k in vb], [vb[k] for k in v if k in vb]) for n, v in hb.items()}
+        vc = {c: x["pass"] for c, x in json.loads(vlm.read_text()).get("clips", {}).items() if x.get("pass") is not None}
+        if vc:  # single-clip VLM verdicts (vlm_deck.py) vs the human majority pass
+            sc = [c for c in clips if c in vc and c in maj]
+            res["n_clips_vlm"] = len(sc)
+            res["kappa_human_pass_vs_vlm_pass"] = cohen_kappa([bool(maj[c]) for c in sc], [vc[c] for c in sc])
     Path(a.out).write_text(json.dumps(res, indent=1))
     print(json.dumps(res, indent=1))
 
