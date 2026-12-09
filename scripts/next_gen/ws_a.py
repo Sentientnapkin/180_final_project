@@ -337,32 +337,63 @@ def cmd_report(a):
     print("\n".join(lines))
 
 
+def hand_rates(hc, task, key):
+    """Hand-check rates for one CFG key ('1', '5.5', 'lx2v4', ...): share of seeds coded D (double / rider /
+    centaur) and G (ghost / mush). Codes per ws_a/hand_check_cfg.json."""
+    codes = [v[key] for v in hc.get(task, {}).values() if key in v]
+    if not codes:
+        return None
+    n = len(codes)
+    head = [c.split(" ")[0] for c in codes]
+    return dict(n=n, D=sum("D" in h for h in head) / n, G=sum("G" in h for h in head) / n,
+                F=sum(any(x in h for x in "DGL") for h in head) / n)
+
+
 def fig_cfg(groups):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    hcp = OUT / "hand_check_cfg.json"
+    hc = json.loads(hcp.read_text()) if hcp.exists() else {}
     tasks = sorted({k[0] for k in groups})
-    fig, axes = plt.subplots(len(tasks), 2, figsize=(10, 3.4 * len(tasks)), squeeze=False)
-    blue, orange = "#2a6fdb", "#e07b00"
+    fig, axes = plt.subplots(len(tasks), 3, figsize=(15, 3.6 * len(tasks)), squeeze=False)
+    blue, orange, red, gray = "#2a6fdb", "#e07b00", "#c0392b", "#7f7f7f"
     for ti, task in enumerate(tasks):
         cf = sorted((k for k in groups if k[0] == task and k[1] == "full40" and k[3] == "none"), key=lambda k: k[2])
-        lx = [k for k in groups if k[0] == task and k[1] == "lx2v4" and k[3] == "none"]
+        lx = [k for k in groups if k[0] == task and k[1] == "lx2v4" and k[2] == 1.0 and k[3] == "none"]
         xs = [k[2] for k in cf]
         ag = [agg(groups[k]) for k in cf]
         ax = axes[ti, 0]
         ax.plot(xs, [g["passes"] / g["n"] for g in ag], "o-", color=blue, label="full40 strict pass rate")
         ax.plot(xs, [g["sb_cond_fail"] / g["n"] for g in ag], "s--", color=orange,
-                label="full40 SingleBody-fail rate")
+                label="full40 SingleBody-condition fail (heuristic)")
         if lx:
             gl = agg(groups[lx[0]])
             ax.axhline(gl["passes"] / gl["n"], color=blue, lw=1, ls=":", label="lx2v4 pass rate (CFG-free)")
-            ax.axhline(gl["sb_cond_fail"] / gl["n"], color=orange, lw=1, ls=":", label="lx2v4 SingleBody-fail")
         ax.set_ylim(-0.05, 1.05)
         ax.set_xlabel("CFG (full40)")
         ax.set_ylabel("rate over seeds")
-        ax.set_title(f"{task}: pass / single-body vs CFG (n={ag[0]['n'] if ag else 0} seeds per point)")
+        ax.set_title(f"{task}: strict schema vs CFG")
         ax.legend(fontsize=7, frameon=False)
         ax = axes[ti, 1]
+        hx, hd, hg, hf = [], [], [], []
+        for x in xs:
+            r = hand_rates(hc, task, f"{x:g}")
+            if r:
+                hx.append(x), hd.append(r["D"]), hg.append(r["G"]), hf.append(r["F"])
+        if hx:
+            ax.plot(hx, hd, "o-", color=red, label="full40 double / rider / centaur (hand)")
+            ax.plot(hx, hg, "s--", color=gray, label="full40 ghost / mush (hand)")
+            ax.plot(hx, hf, "^:", color="k", lw=1, label="full40 any failure (double, ghost or no return)")
+        r = hand_rates(hc, task, "lx2v4")
+        if r:
+            ax.axhline(r["F"], color="k", ls=":", lw=1, label=f"lx2v4 any failure (hand) = {r['F']:.2f}")
+        ax.set_ylim(-0.05, 1.05)
+        ax.set_xlabel("CFG (full40)")
+        ax.set_ylabel("share of seeds")
+        ax.set_title(f"{task}: hand-checked body structure vs CFG")
+        ax.legend(fontsize=7, frameon=False)
+        ax = axes[ti, 2]
         ys = [[r["comp"]["lpips_t_bbox"] for r in groups[k]] for k in cf]
         for x, y in zip(xs, ys):
             ax.scatter([x] * len(y), y, color=blue, alpha=0.5, s=14)
@@ -370,7 +401,7 @@ def fig_cfg(groups):
         if lx:
             ax.axhline(np.mean([r["comp"]["lpips_t_bbox"] for r in groups[lx[0]]]), color=blue, ls=":",
                        label="lx2v4")
-        ax.axhline(0.20, color="#888", lw=0.8, label="Gradual threshold 0.20")
+        ax.axhline(0.20, color=gray, lw=0.8, label="Gradual threshold 0.20")
         ax.set_xlabel("CFG (full40)")
         ax.set_ylabel("peak LPIPS-T in bbox")
         ax.set_title(f"{task}: temporal pop vs CFG")
@@ -385,6 +416,10 @@ def cmd_evolution(a):
     from eval_bench.common import read_clip
     frames = [int(f) for f in a.frames.split(",")]
     tw, th = 208, 120
+    cx, cy, cw, ch = (int(v) for v in a.crop.split(",")) if a.crop else (0, 0, None, None)
+    crop = (lambda f: f[cy:cy + ch, cx:cx + cw]) if a.crop else (lambda f: f)  # noqa: E731
+    if a.crop:
+        th = round(tw * ch / cw)
     rows = []
     for rd in a.run:
         d = Path(rd)
@@ -395,12 +430,12 @@ def cmd_evolution(a):
             if int(k) not in keep and not a.all_steps:
                 continue
             v, _ = read_clip(d / f"x0_step{int(k)}.mp4")
-            tiles = [cv2.resize(v[f], (tw, th), interpolation=cv2.INTER_AREA) for f in frames]
+            tiles = [cv2.resize(crop(v[f]), (tw, th), interpolation=cv2.INTER_AREA) for f in frames]
             lab = f"{parse_run_name(d.name)['method']} {round(100 * (int(k) + 1) / n)}% (step {int(k) + 1}/{n}, sigma {s:.2f})"
             rows.append((lab, np.concatenate(tiles, 1)))
         v, _ = read_clip(d / "out.mp4")
         rows.append((f"{parse_run_name(d.name)['method']} final output",
-                     np.concatenate([cv2.resize(v[f], (tw, th), interpolation=cv2.INTER_AREA) for f in frames], 1)))
+                     np.concatenate([cv2.resize(crop(v[f]), (tw, th), interpolation=cv2.INTER_AREA) for f in frames], 1)))
     lw = 300
     head = np.full((22, lw + tw * len(frames), 3), 255, np.uint8)
     for j, f in enumerate(frames):
@@ -458,6 +493,7 @@ def main():
     ap.add_argument("--all-steps", action="store_true", help="evolution: every captured step, not only 25/50/75/100%%")
     ap.add_argument("--frames", default="9,17,25,33,37,41")
     ap.add_argument("--cols", type=int, default=2)
+    ap.add_argument("--crop", default=None, help="evolution: x,y,w,h crop of every tile")
     ap.add_argument("--out", default=str(OUT / "ws_a_denoising_evolution.jpg"))
     a = ap.parse_args()
     if a.cmd in ("render", "decode") and os.environ.get("CUDA_VISIBLE_DEVICES") != str(a.gpu):

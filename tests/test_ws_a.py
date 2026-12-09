@@ -44,6 +44,14 @@ def test_job_and_run_name_roundtrip():
     assert ws_a.parse_run_name(ws_a.run_name(j)) == dict(method="lx2v4", cfg=1.0, sched="none", seed=0)
 
 
+def test_hand_rates():
+    hc = {"beach": {"s0": {"1": "G", "5": "D", "lx2v4": "C"}, "s1": {"1": "G+D", "5": "D+L", "lx2v4": "D (mild)"}}}
+    assert ws_a.hand_rates(hc, "beach", "5") == dict(n=2, D=1.0, G=0.0, F=1.0)
+    assert ws_a.hand_rates(hc, "beach", "1") == dict(n=2, D=0.5, G=1.0, F=1.0)
+    assert ws_a.hand_rates(hc, "beach", "lx2v4")["D"] == 0.5
+    assert ws_a.hand_rates(hc, "cal", "5") is None
+
+
 if __name__ == "__main__":
     for k, f in list(globals().items()):
         if k.startswith("test_"):
