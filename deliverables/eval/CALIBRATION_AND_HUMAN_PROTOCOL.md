@@ -1,6 +1,7 @@
 # Pass-schema recalibration and human rating protocol
 
 Credibility run, Steps 3–4.
+- **Status (final submission):** the human rating app is built and verified (Section 2) but human ratings were **deferred** and not collected. No human-agreement numbers are reported. The local VLM judge did run on the deck (Section 4).
 - **Code:** `scripts/eval_bench/recalibrate_schema.py` (unit test `tests/test_recalibrate_schema.py`), `build_deck.py`,
   `serve_rater.py --deck`, `analyze_human_ratings.py`.
 - **Outputs:** `morph_runs/eval_framework/credibility_run/step3_calibration/` and `step4_human_deck/`.
@@ -88,18 +89,32 @@ Credibility run, Steps 3–4.
   # after rating:
   source scripts/env_gpu.sh 1; D=/data/backups/rganapa/Sebastian/morph_runs/eval_framework/credibility_run/step4_human_deck
   $RT scripts/eval_bench/analyze_human_ratings.py --ratings $D/ratings --out $D/agreement.json \
-      --results $D/deck_metric_rows.json --vlm $D/none.json
+      --results $D/deck_metric_rows.json --vlm $D/vlm_deck.json
   ```
 - **Verified:**
   - Headless HTTP smoke test: index, session, mp4 and strip return 200; `deck_key.json` returns 404; `/save` writes `ratings/rater_<id>.json`. The test file was deleted.
   - `analyze_human_ratings.py` ran end to end on two dummy raters, which were then deleted.
 
-## 3. Human results: placeholders
+## 3. Human results: deferred
 
-| Quantity | Value |
-|---|---|
-| Raters / clips rated | _TBD_ |
-| Krippendorff α per property (ordinal), α pass (nominal), Fleiss κ pass | _TBD_ |
-| Cohen κ, human majority vs strict schema Pass / vs recalibrated Pass | _TBD_ |
-| Human pass rate: football finals | _TBD_ |
-| Part B swap buckets, Ours vs B3 / B1 / B2 | _TBD_ |
+Human ratings were not collected for the final submission. The deck, the rater app and the analysis script are kept as they are, so a rating round can still be run later with the commands in Section 2. The placeholder results table was removed.
+
+## 4. Local VLM judge on the deck
+
+- **Setup:** Qwen2.5-VL-7B (local, no paid API), run on the same blinded deck items.
+  - Code: `scripts/eval_bench/vlm_deck.py`. Output: `step4_human_deck/vlm_deck.json`.
+  - Each clip becomes a 12-frame contact sheet of the source-only R1 crop, as in Exp 1.
+- **Part B (8 pairs, each judged in both orders):** 6/8 pairs are swap-consistent; the 2 tex pairs (Ours vs B1, Ours vs B3) are inconsistent.
+
+  | Task | Ours (B5) vs | VLM bucket |
+  |---|---|---|
+  | beach | B2 vanilla VACE | prefers Ours |
+  | beach | B1 FLF2V | prefers B1 |
+  | beach | B3 VACE + our keys | prefers B3 |
+  | cal | B1 / B2 / B3 | prefers Ours (all 3) |
+  | tex | B1 / B3 | inconsistent (flips with order) |
+
+- **Part A (22 single clips, pass/fail):** 0/22 pass, including the genuine reference morphs.
+  - The replies cite "hard cuts" between frames. A still-frame grid shows the change only as jumps between tiles, so the judge reads every morph as a cut.
+  - These single-clip verdicts are therefore degenerate (a constant "fail") and carry no information. Do not use them as a quality signal.
+- **Takeaway:** the pairwise judge gives a usable swap-checked signal on 6/8 pairs (Ours preferred in 4 of those 6). The single-clip judge does not work with contact sheets. Neither replaces human ratings.
