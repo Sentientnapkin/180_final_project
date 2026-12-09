@@ -180,6 +180,8 @@ class AnchoredRenderer:
         # J-3way embeddings (positive: h|m|a concatenated, negative: neg x3), as run_vace_anchored.render
         weights = rva.attention_weights(args, slots)
         texts = [args.prompt_h, args.prompt_m, args.prompt_a]
+        if getattr(args, "prompt_m_return", None):  # J3 4th condition [h, m, a, m_ret] (rva.attention_weights)
+            texts.append(args.prompt_m_return)
         pe = torch.cat([self.prompt(t) for t in texts], 1)
         ne_one = self.prompt(args.negative_prompt or "")
         ne = torch.cat([ne_one] * len(texts), 1)
