@@ -125,6 +125,11 @@ class AnchoredRenderer:
     def __init__(self, engine):
         self.e = engine
         self._anchors = {}
+        # Optional per-step hooks (default off -> the loop is unchanged). scale_fn(i, sigma, steps) -> VACE context
+        # scale for step i (None: keep args.conditioning_scale); x0_fn(i, sigma, steps, x0_hat) receives the
+        # predicted clean latent x_t - sigma * v (after CFG) before the scheduler step.
+        self.scale_fn = None
+        self.x0_fn = None
         # 49 full-res frames through the FP32 VAE do not fit next to DiT + T5 on 80 GB: park T5 on the CPU and
         # bring it back only for an uncached prompt (embeddings are cached in memory and on disk).
         engine.pipe.text_encoder.to("cpu")
@@ -233,6 +238,11 @@ class AnchoredRenderer:
                 for i, t in enumerate(sched.timesteps):
                     x = latents.to(tr.dtype)
                     ts = t.expand(1)
+                    if self.scale_fn is not None or self.x0_fn is not None:
+                        sig = float(sched.sigmas[i])
+                        s_i = self.scale_fn(i, sig, opts.steps) if self.scale_fn is not None else None
+                        if s_i is not None:
+                            scale_t = torch.full_like(scale_t, float(s_i))
                     cache.set("cond", i)
                     blend.uncond = False
                     with tr.cache_context("cond"):
@@ -245,6 +255,8 @@ class AnchoredRenderer:
                             unc = tr(hidden_states=x, timestep=ts, encoder_hidden_states=ne, control_hidden_states=cond,
                                      control_hidden_states_scale=scale_t, attention_kwargs=None, return_dict=False)[0]
                         pred = unc + opts.cfg * (pred - unc)
+                    if self.x0_fn is not None:
+                        self.x0_fn(i, sig, opts.steps, latents.float() - sig * pred.float())
                     latents = sched.step(pred, t, latents, return_dict=False)[0]
         finally:
             cache.remove()
