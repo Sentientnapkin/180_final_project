@@ -52,40 +52,51 @@ def table(rows):
     return "\n".join(md)
 
 
+SHORT = {"c480": "c480\n832x480", "M": "M\n1040x592", "H": "H\n1152x656", "A": "A\n720 current",
+         "B": "B\n720 margins\nx1.5", "C": "C\n720 matched\nlocks", "D": "D\n720 B+C", "E": "E\n720 shift\n7.5"}
+
+
+def rate(shot, cell, seeds=None, key="rider"):
+    hand = json.loads((WS / "hand_check.json").read_text())
+    names = [k for k in hand if k.startswith(f"{shot}_{cell}_s")
+             and (seeds is None or int(k.rsplit("_s", 1)[1]) in seeds)]
+    if not names:
+        return None, ""
+    bad = sum(hand[k][0] in (("rider",) if key == "rider" else ("rider", "ghost")) for k in names)
+    return bad / len(names), f"{bad}/{len(names)}"
+
+
 def figure(rows, out):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     colors = {"beach": "#257de0", "uwh": "#f47230"}  # reference palette slots 1-2
-    cells = [c for c, _ in CELLS if any(r["cell"] == c for r in rows)]
-    descs = {c: d for c, d in CELLS}
-    fig, axes = plt.subplots(1, 2, figsize=(13, 4.6), sharey=True)
-    for ax, (key, title) in zip(axes, [("rider", "Solid riders (hand check)"),
-                                       ("any_double", "Any double body (riders + ghost doubles)")]):
+    panels = [("Seeds 0-3, every cell: solid riders", [c for c, _ in CELLS], (0, 1, 2, 3), "rider"),
+              ("Seeds 0-3, every cell: any double body (riders + ghosts)", [c for c, _ in CELLS], (0, 1, 2, 3), "any"),
+              ("Dose-response, all seeds: riders", ["c480", "M", "H", "A"], None, "rider")]
+    fig, axes = plt.subplots(1, 3, figsize=(17, 4.8), sharey=True, gridspec_kw={"width_ratios": [8, 8, 4]})
+    for ax, (title, cells, seeds, key) in zip(axes, panels):
         x = np.arange(len(cells))
         w = 0.38
         for i, (shot, name) in enumerate(SHOTS):
-            vals, ns = [], []
-            for c in cells:
-                r = next((r for r in rows if r["shot"] == shot and r["cell"] == c), None)
-                vals.append(r[key] / r["n"] if r else np.nan)
-                ns.append(f"{r[key]}/{r['n']}" if r else "")
+            res = [rate(shot, c, seeds, key) for c in cells]
             pos = x + (i - 0.5) * (w + 0.02)
+            vals = [np.nan if r[0] is None else r[0] for r in res]
             bars = ax.bar(pos, vals, w, color=colors[shot], label=name, zorder=3)
-            for b, t, v in zip(bars, ns, vals):
+            for b, (v, t) in zip(bars, res):
                 if t:
-                    ax.text(b.get_x() + b.get_width() / 2, (0 if np.isnan(v) else v) + 0.02, t, ha="center",
-                            va="bottom", fontsize=8, color="#333333")
+                    ax.text(b.get_x() + b.get_width() / 2, (v or 0) + 0.02, t, ha="center", va="bottom", fontsize=7.5,
+                            color="#333333")
         ax.set_xticks(x)
-        ax.set_xticklabels([f"{c}\n{descs[c]}" for c in cells], fontsize=7.5)
-        ax.set_title(title, fontsize=11, loc="left")
+        ax.set_xticklabels([SHORT[c] for c in cells], fontsize=7.5)
+        ax.set_title(title, fontsize=10, loc="left")
         ax.set_ylim(0, 1.15)
         ax.grid(axis="y", color="#e6e6e6", zorder=0)
-        for s in ("top", "right"):
-            ax.spines[s].set_visible(False)
-    axes[0].set_ylabel("share of seeds")
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+    axes[0].set_ylabel("share of seeds (hand check)")
     axes[0].legend(frameon=False, fontsize=9, loc="upper left")
-    fig.suptitle("Native-720p rider factorial (lx2v4, CFG 1.0, same 480p-built bundle resized in run_vace_anchored)",
+    fig.suptitle("WS-B native-720p rider study (lx2v4, CFG 1.0; the same 480p-built bundle resized by run_vace_anchored)",
                  fontsize=11, x=0.01, ha="left")
     fig.tight_layout()
     fig.savefig(out, dpi=150)
