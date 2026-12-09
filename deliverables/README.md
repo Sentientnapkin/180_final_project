@@ -11,7 +11,7 @@ Write-ups and figures only. Videos and the full working data (36 GB) stay on the
 - `EVAL_FRAMEWORK_REPORT.md`: the method-independent evaluation framework (metrics, regions, timing, pass schema, rater app).
 - `EXP1_STRESS_TEST.md` + `fig1_metric_stress_matrix.png`: which metrics catch which failure modes, over 34 blinded clips. Only the single-body check catches riders and cross-dissolves, CLIP misses head-only morphs, and the VLM judge is position-biased.
 - `BASELINE_COMPARISON.md`: early re-cut of the Exp 1 scores (biased sample). **Superseded by `FAIR_BASELINES.md`.**
-- `FAIR_BASELINES.md` + `fig_fair_failure_modes.png` + `fig_fair_qualitative_{beach,cal,tex}.jpg`: matched-conditioning baselines B0–B5 on beach, cal and tex, seeds 0–3, in three views (single sample, best of 4, equal wall-clock).
+- `FAIR_BASELINES.md` + `fig_fair_failure_modes.png` + `fig_fair_qualitative_{beach,cal,tex}.png`: matched-conditioning baselines B0–B5 on beach, cal and tex, seeds 0–3, in three views (single sample, best of 4, equal wall-clock).
   - Only ours (B5) passes: beach 3/4, 7/16 over 16 seeds.
   - Ours vs B3 (vanilla VACE + our keyframes): the keys alone do not explain the gain.
 - `FOOTBALL_FINALS.md` + `fig_football_finals_strips.png` + `fig_beach720_audit_strip.png`: method-independent scores of the 4 football finals (0/4 strict) and the beach 720p seed audit.

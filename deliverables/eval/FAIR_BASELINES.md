@@ -100,9 +100,9 @@ B3 gets the same keyframes as ours, but none of our envelope / plate-fill / J-3w
 ![Failure rate per schema condition](fig_fair_failure_modes.png)
 
 Qualitative strips, seed shown = best of 4:
-- [beach](fig_fair_qualitative_beach.jpg)
-- [cal](fig_fair_qualitative_cal.jpg)
-- [tex](fig_fair_qualitative_tex.jpg)
+- [beach](fig_fair_qualitative_beach.png)
+- [cal](fig_fair_qualitative_cal.png)
+- [tex](fig_fair_qualitative_tex.png)
 
 ## B6 (Ditto / Lucy-Edit)
 
