@@ -58,7 +58,8 @@ DELIV = Path("/data/backups/rganapa/Sebastian/180_final_project/deliverables/nex
 # shot key -> football dir, bundle (read-only; copied into ws_c/inputs), frozen seed, defenders paste
 SHOTS = {
     "uw": {"dir": "uwh_hl1_81w", "bundle": WSB / "inputs/uwh/orig", "seed": 7, "defenders": False,
-           "native": {7: WSB / "runs/uwh_A_s7", 0: WSB / "runs/uwh_A_s0"}},
+           "native": {7: WSB / "runs/uwh_A_s7", 0: WSB / "runs/uwh_A_s0", 1: WSB / "runs/uwh_A_s1",
+                      2: WSB / "runs/uwh_A_s2"}},
     "tex": {"dir": "tex_hl1_81w", "bundle": FB / "tex_hl1_81w/bundles/b6", "seed": 4, "defenders": True, "native": {}},
 }
 
@@ -102,11 +103,12 @@ def lowpass_project(z, z0, eps, sigma, lam, lp_sigma):
     return (z.float() + lam * gaussian_lowpass(zt - z.float(), lp_sigma)).to(z.dtype)
 
 
-def lam_schedule(k, n_steps, lam0=1.0):
-    """lambda for the k-th committed sample (k = 1..n_steps): lam0 at k = 1, linear to 0 at k = 1 + ceil(n/2)."""
+def lam_schedule(k, n_steps, lam0=1.0, frac=0.5):
+    """lambda for the k-th committed sample (k = 1..n_steps): lam0 at k = 1, linear to 0 at k = 1 + ceil(frac * n)
+    (frac 0.5: over the first half of the steps; 0.75: held longer)."""
     if k < 1:
         return 0.0
-    K = max(1, math.ceil(n_steps / 2))
+    K = max(1, math.ceil(round(frac * n_steps, 6)))
     return float(lam0 * max(0.0, 1.0 - (k - 1) / K))
 
 
@@ -142,11 +144,11 @@ def make_refiner(engine):
     import anchored
 
     class Refiner(anchored.AnchoredRenderer):
-        def refine(self, args, opts, init_frames, s0, lam0, lp_sigma, out_mp4):
+        def refine(self, args, opts, init_frames, s0, lam0, lp_sigma, out_mp4, lam_frac=0.5):
             with self.e.torch.no_grad():
-                return self._refine(args, opts, init_frames, s0, lam0, lp_sigma, out_mp4)
+                return self._refine(args, opts, init_frames, s0, lam0, lp_sigma, out_mp4, lam_frac)
 
-        def _refine(self, args, opts, init_frames, s0, lam0, lp_sigma, out_mp4):
+        def _refine(self, args, opts, init_frames, s0, lam0, lp_sigma, out_mp4, lam_frac=0.5):
             import torch
             import engine as eng
             import latent_anchoring as la
@@ -208,7 +210,7 @@ def make_refiner(engine):
 
             def projector(x, i, sig, kind):
                 x = bg(x, i, sig, kind)
-                lam = lam_schedule(i, n, lam0) if lp_sigma else 0.0
+                lam = lam_schedule(i, n, lam0, lam_frac) if lp_sigma else 0.0
                 if lam > 0:
                     y = lowpass_project(x, z0, eps, sig, lam, lp_sigma)
                     trace.append({"i": i, "sigma": round(sig, 4), "kind": kind, "lam": round(lam, 3),
@@ -295,7 +297,8 @@ def cmd_worker(a):
                 if job["init"] not in inits:
                     inits[job["init"]] = read_frames(job["init"])
                 _, st = r.refine(args, opts, inits[job["init"]], float(job["s0"]), float(job.get("lam0", 1.0)),
-                                 job.get("lp_sigma"), out / "out.mp4")
+                                 job.get("lp_sigma"), out / "out.mp4",
+                                 float(job.get("lam_frac", 0.5)))
             st.update(job=job, wall=round(time.monotonic() - tj, 1))
             (out / "log.json").write_text(json.dumps(st, indent=1, default=str))
             print(json.dumps({"name": job["name"], "wall": st["wall"]}), flush=True)
@@ -328,6 +331,8 @@ def tag(job):
     lp = f"lp{job['lp_sigma']:g}".replace(".", "p") if job.get("lp_sigma") else "none"
     if job.get("lp_sigma") and job.get("lam0", 1.0) != 1.0:
         lp += f"l{job['lam0']:g}".replace(".", "p")
+    if job.get("lp_sigma") and job.get("lam_frac", 0.5) != 0.5:
+        lp += f"f{int(round(job['lam_frac'] * 100))}"
     return f"{pre}_s{int(round(job['s0'] * 100)):02d}_{lp}"
 
 
@@ -361,7 +366,41 @@ def build_jobs(cfg_full=2.5):
     return jobs
 
 
+def build_probe():
+    """Follow-up probe: lx2v4 s0 in {0.60, 0.70, 0.75}, LP3 held over 75 % of the steps, 4 seeds; no-projection
+    ablation at 0.70 / 0.75; tex native 720p s1/s2 (uw natives s1/s2 reused from WS-B)."""
+    jobs = {}
+    for shot, s in SHOTS.items():
+        seeds = [s["seed"], 0, 1, 2]
+        base = dict(shot=shot, bundle=str(bundle_dir(shot)), init=str(init_clip(shot)), preset="lx2v4")
+        cells = [dict(s0=s0, lp_sigma=3.0, lam_frac=0.75, seed=sd) for s0 in (0.60, 0.70, 0.75) for sd in seeds]
+        cells += [dict(s0=s0, lp_sigma=None, seed=sd) for s0 in (0.70, 0.75) for sd in seeds]
+        if shot == "tex":
+            cells += [dict(s0=None, seed=sd) for sd in (1, 2)]
+        lst = []
+        for c in cells:
+            j = {**base, **c}
+            j["name"] = f"{shot}_{tag(j)}_s{j['seed']}"
+            j["out_dir"] = str(WS / "runs" / j["name"])
+            lst.append(j)
+        jobs[shot] = lst
+    return jobs
+
+
 def cmd_jobs(a):
+    if a.probe:
+        for shot, lst in build_probe().items():
+            p = WS / "jobs" / f"probe_{shot}_lx2v4.json"
+            p.write_text(json.dumps(lst, indent=1))
+            print(p, len(lst))
+        for shot, s in SHOTS.items():
+            for seed, src in s["native"].items():
+                d = WS / "runs" / f"{shot}_native_s{seed}"
+                d.mkdir(parents=True, exist_ok=True)
+                if not (d / "out.mp4").exists():
+                    os.symlink(src / "out.mp4", d / "out.mp4")
+                    (d / "reused_from.txt").write_text(str(src) + "\n")
+        return
     jobs = build_jobs(a.cfg)
     (WS / "jobs").mkdir(parents=True, exist_ok=True)
     for shot in SHOTS:
@@ -396,6 +435,8 @@ def cmd_post(a):
     import fb_720
     for d in sorted((WS / "runs").iterdir()):
         if not (d / "out.mp4").exists() or (d / "final.mp4").exists():
+            continue
+        if not ((d / "log.json").exists() or (d / "reused_from.txt").exists()):  # render still being written
             continue
         shot, _, _ = run_meta(d.name)
         s = SHOTS[shot]
@@ -443,10 +484,14 @@ def cmd_score(a):
     from eval_bench.common import Models, read_clip
     from eval_bench.score import TaskCtx, score_clip
     models = Models(a.device)
-    dst = WS / "scores.json"
+    dst = WS / (a.dst or "scores.json")
     res = json.loads(dst.read_text()) if dst.exists() else {}
+    done = json.loads((WS / "scores.json").read_text()) if (WS / "scores.json").exists() else {}
     ctxs = {}
-    for d in sorted((WS / "runs").iterdir()):
+    k, nsh = (int(x) for x in a.shard.split("/"))
+    for j, d in enumerate(sorted((WS / "runs").iterdir())):
+        if j % nsh != k or (d.name in done and not a.force):
+            continue
         f = d / "final.mp4"
         if not f.exists() or (d.name in res and not a.force):
             continue
@@ -535,6 +580,8 @@ def cmd_sheets(a):
     (WS / "sheets").mkdir(exist_ok=True)
     for shot in SHOTS:
         runs = sorted(d for d in (WS / "runs").iterdir() if d.name.startswith(shot + "_") and (d / "final.mp4").exists())
+        if a.runs:  # substring filter, e.g. "_s60_,_s70_,_s75_,native,post"
+            runs = [d for d in runs if any(k in d.name for k in a.runs.split(","))]
         boxes = track_boxes(shot, (400, 400))
         rows = []
         for d in runs:
@@ -549,7 +596,7 @@ def cmd_sheets(a):
             cv2.putText(bar, f"{d.name}  frames {DENSE[shot].start}..{DENSE[shot].stop - 1} step 3", (6, 16),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1, cv2.LINE_AA)
             rows.append(np.concatenate([bar, row], 0))
-        out = WS / "sheets" / f"dense_{shot}.jpg"
+        out = WS / "sheets" / f"dense_{shot}{a.suffix}.jpg"
         cv2.imwrite(str(out), cv2.cvtColor(np.concatenate(rows, 0), cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 88])
         print(out)
 
@@ -575,7 +622,7 @@ def cmd_zoom(a):
                 tiles.append(cv2.resize(fr[t][y0:y0 + 320, x0:x0 + 320], (480, 480), interpolation=cv2.INTER_CUBIC))
             row = np.concatenate(tiles, 1)
             rows.append(label(row, f"{name}   frames {ZOOM[shot]}"))
-        out = WS / "zoom" / f"zoom_{shot}.jpg"
+        out = WS / "zoom" / f"zoom_{shot}{a.suffix}.jpg"
         cv2.imwrite(str(out), cv2.cvtColor(np.concatenate(rows, 0), cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 90])
         print(out)
 
@@ -600,8 +647,8 @@ def cmd_review(a):
             full.append(np.concatenate([label(cv2.resize(v[t], (960, 540), interpolation=cv2.INTER_AREA), f"{lb}  f{t}")
                                         for v, lb in zip(vids, labels)], 0))
         k = len(names)
-        write_mp4(WS / "review" / f"{shot}_{k}up_zoom_halfspeed.mp4", crop, 8)
-        write_mp4(WS / "review" / f"{shot}_{k}up_full_halfspeed.mp4", full, 8)
+        write_mp4(WS / "review" / f"{shot}_{k}up_zoom_halfspeed{a.suffix}.mp4", crop, 8)
+        write_mp4(WS / "review" / f"{shot}_{k}up_full_halfspeed{a.suffix}.mp4", full, 8)
         for name in names:
             d = WS / "runs" / name
             if not (d / "final_halfspeed.mp4").exists() and (d / "final.mp4").exists():
@@ -634,7 +681,8 @@ def cmd_drift(a):
 
 
 CELL_ORDER = ["post", "native", "lx_s30_none", "lx_s30_lp3", "lx_s45_none", "lx_s45_lp3", "lx_s45_lp2", "lx_s45_lp4",
-              "lx_s60_none", "lx_s60_lp3", "f40c25_s30_none", "f40c25_s30_lp3", "f40c25_s45_none", "f40c25_s45_lp3"]
+              "lx_s60_none", "lx_s60_lp3", "lx_s60_lp3f75", "lx_s70_none", "lx_s70_lp3f75", "lx_s75_none",
+              "lx_s75_lp3f75", "f40c25_s30_none", "f40c25_s30_lp3", "f40c25_s45_none", "f40c25_s45_lp3"]
 CELL_LABEL = {"post": "fb_720 post (baseline)", "native": "native 720p from noise (lx2v4)", "source720": "real 720p source"}
 
 
@@ -709,6 +757,10 @@ def main():
     ap.add_argument("--cfg", type=float, default=2.5)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--probe", action="store_true")
+    ap.add_argument("--suffix", default="")
+    ap.add_argument("--dst", default="")
+    ap.add_argument("--shard", default="0/1")
     ap.add_argument("--runs", default="")
     ap.add_argument("--labels", default="")
     a = ap.parse_args()

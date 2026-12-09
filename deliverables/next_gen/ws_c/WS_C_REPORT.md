@@ -4,7 +4,9 @@ Videos and full-resolution sheets live in morph_runs/next_gen_opt/phase2_algorit
 
 Agent C, 2026-12-09. GPUs 4 and 6 (rendering); scoring on GPU 4. Code: `scripts/next_gen/ws_c.py`; tests: `tests/test_ws_c.py` (8 pass). 44 renders + 2 baselines, all scored and hand-checked.
 
-## TL;DR (verdict: **Mixed**)
+> **Update (follow-up probe, 4 seeds):** lx2v4 refinement at s0 0.75 **without** projection is still rider-free (0/8 vs native 5/8 riders or doubles on the same seeds). It reaches 1.09x fb_720 post Laplacian variance on Washington (Texas 0.94x, its baseline is inflated by upscale speckle). Holding the projection longer cancels the gain. Updated verdict: **Mixed, leaning Win**. See "Follow-up probe" below.
+
+## TL;DR, round 1 (verdict: **Mixed**)
 - **Riders: refinement 0/40 vs native 720p 3/4 (+1 hybrid).** Every refine variant keeps the accepted 480p single-body layout on both shots and both noise seeds, including the frozen seeds and seed 0. That holds for lx2v4 and full40 CFG 2.5, for sigma0 0.30, 0.45 and even 0.60, with or without projection.
   - Native 720p from noise on the same bundles: Washington s0 rider, s7 centaur-like hybrid (player torso on a husky body to f80); Texas s0 and s4 riders, with the player standing beside/behind the bull f33-45.
 - **Sharpness: no measurable gain over fb_720 post.**
@@ -108,3 +110,68 @@ Sources: `sheets/dense_{uw,tex}.jpg` (actor-tracked crops every 3 f), `sheets/pa
 - Keep fb_720 post as the shipping 720p path, or swap in lx2v4 s0.45 refinement as a cheap clean-up pass (about 90 s per shot).
   - The refinement is rider-safe and removes upscale speckle, but it does not deliver native-720p detail.
 - To get more detail, try sigma0 0.6-0.75 with the LP3 projection held longer (lambda over 3/4 of the steps) on 4 seeds. In that regime the projection is what should keep the layout.
+
+## Follow-up probe: higher sigma0, projection held longer (4 seeds)
+Added at the coordinator's request after the first verdict. GPUs 4 and 2; GPU 6 was not used because the user's run_v0 is on it.
+- **Setup:**
+  - lx2v4 refinement at s0 in {0.60, 0.70, 0.75}, with the LP3 projection held over 75 % of the steps (lambda 1, .67, .33, 0 over the 4 steps; cell `lp3f75`).
+  - No-projection ablation at s0 0.70 and 0.75.
+  - 4 noise seeds per cell: Washington 7, 0, 1, 2; Texas 4, 0, 1, 2. That is 40 new refines.
+  - Native 720p controls on the same 4 seeds: Washington s1/s2 reused from WS-B; Texas s1/s2 newly rendered.
+- **Scoring and hand check** as above: `sheets/dense_{uw,tex}_probe.jpg` and the `probe_*` parts, plus `hand_check.json`.
+
+| shot | cell | n | riders / doubles (hand) | single_body flag | LPIPS-T leg peak | Lap var R1 | vs post | HF energy R1 | low-band drift vs init |
+|---|---|---|---|---|---|---|---|---|---|
+| uw | fb_720 post | 1 | 0/1 | 0/1 | 0.185 | 760 | 1.00 | 40.9 | 0 |
+| uw | native 720p (s0,1,2,7) | 4 | **3 R + 1 hybrid** | 0/4 | 0.181 | 792 | 1.04 | 39.9 | 9.37 |
+| uw | lx s0.45 LP3 (round 1 best) | 2 | 0/2 | 0/2 | 0.187 | 749 | 0.99 | 39.0 | 2.95 |
+| uw | lx s0.60 LP3 f75 | 4 | 0/4 | 0/4 | 0.194 | 760 | 1.00 | 39.8 | 3.02 |
+| uw | lx s0.70 LP3 f75 | 4 | 0/4 | 0/4 | 0.190 | 770 | 1.01 | 40.2 | 3.20 |
+| uw | lx s0.70 none | 4 | 0/4 | 0/4 | 0.189 | 812 | 1.07 | 42.2 | 3.67 |
+| uw | lx s0.75 LP3 f75 | 4 | 0/4 | 0/4 | 0.190 | 774 | 1.02 | 40.3 | 3.33 |
+| uw | **lx s0.75 none** | 4 | **0/4** | 1/4 (s2, false positive) | 0.188 | **826** | **1.09** | **42.8** | 3.86 |
+| tex | fb_720 post | 1 | 0/1 | 0/1 | 0.280 | 1081 | 1.00 | 56.2 | 0 |
+| tex | native 720p (s0,1,2,4) | 4 | **2 R + 1 ghost + 1 late** | 0/4 | 0.276 | 1145 | 1.06 | 55.7 | 6.05 |
+| tex | lx s0.45 LP3 (round 1 best) | 2 | 0/2 | 0/2 | 0.266 | 968 | 0.90 | 48.1 | 3.24 |
+| tex | lx s0.60 LP3 f75 | 4 | 0/4 | 0/4 | 0.265 | 968 | 0.90 | 48.5 | 3.35 |
+| tex | lx s0.70 LP3 f75 | 4 | 0/4 | 0/4 | 0.265 | 969 | 0.90 | 48.7 | 3.52 |
+| tex | lx s0.70 none | 4 | 0/4 | 0/4 | 0.265 | 1007 | 0.93 | 50.7 | 4.01 |
+| tex | lx s0.75 LP3 f75 | 4 | 0/4 | 0/4 | 0.265 | 969 | 0.90 | 48.8 | 3.64 |
+| tex | **lx s0.75 none** | 4 | **0/4** | 0/4 | 0.269 | **1016** | **0.94** | **51.1** | 4.18 |
+
+The full per-cell table is in `table.md`; the figure is `fig_ws_c_sharpness.png`. Low-band drift is mean |G16(run) - G16(post)| in the generate corridor, RGB 0-255 (`drift.json`).
+
+### Findings
+1. **Still rider-free up to s0 0.75.**
+   - Refines: 0/40 new runs have a rider or double, so 0/80 counting round 1.
+   - Native 720p on the same seeds: Washington 3/4 riders + 1 hybrid; Texas 2/4 riders + 1 ghost cross-dissolve + 1 late pop-in.
+   - Even at s0 0.75 the init latent keeps the 480p single-body layout: low-band drift is 3.3-4.2, against 6-9 for native.
+   - The single_body heuristic flagged uw s0.75-none s2 at f68-75. The zoom (`sheets/check_uw_s75_none_s2.jpg`) shows one clean husky, so the flag is a false positive.
+2. **Holding the projection longer trades sharpness for layout lock that is not needed.**
+   - LP3 f75 holds drift about 13 % lower than no projection (Washington 3.33 vs 3.86 at 0.75).
+   - It also cancels almost all of the sharpness gain: 1.02x vs 1.09x on Washington, 0.90x vs 0.94x on Texas.
+   - The no-projection runs were already rider-free, so at s0 <= 0.75 the projection costs detail without buying any structural safety.
+3. **Sharpness.**
+   - **Washington, lx s0.75 without projection, is the first setting above both baselines:** Laplacian variance 1.09x fb_720 post and 1.04x native 720p; HF energy 42.8 vs 40.9 post and 39.9 native.
+   - By eye, the husky gets a real dog face (eyes, open mouth, ear contrast) at f72-80, where fb_720 post and the 0.45 refine keep the upscaled helmet-like head (`zoom_uw_probe.png`).
+   - **Texas stays below the baseline's number** (0.94x). The baseline figure is inflated by the upscale speckle along the bull's outline, which every refine removes; by eye the refined bull and jersey are cleaner (`zoom_tex_probe.png`).
+   - The real 720p source is still 1.6-1.8x.
+   - The gain grows with s0 and shows no sign of saturating at 0.75.
+4. **Costs.**
+   - On Texas the inherited bull-fur "hood" on the player (f48-51, present in the baseline) reads more clearly as a bull head with horns at s0 >= 0.70. That is a hybrid the 480p morph already has, made more legible, not a new body.
+   - LPIPS-T leg peak is flat: Washington 0.188-0.194 vs 0.185; Texas 0.265-0.269 vs 0.280.
+   - Each run is about 90 s at 720p.
+
+### Updated verdict: **Mixed, leaning Win**
+- **Recommended 720p promotion:** lx2v4 refinement from the fb_720 post init at **s0 0.75 with no projection**, one fixed seed.
+  - It beats native 720p structurally (0/8 vs 5/8 riders or doubles on the same seeds).
+  - It beats fb_720 post on detail for Washington (1.09x Laplacian variance, a real husky face) and removes the upscale speckle on both shots.
+  - It does not reach real-720p sharpness, and Texas's measured Laplacian variance stays below the speckled baseline.
+- The low-pass projection is unnecessary at s0 <= 0.75.
+- s0 0.8-0.85 is the natural next probe. That is where the projection may start to matter, with a hand check of riders.
+
+### Review (best new setting)
+- 3-up half speed (fb_720 post | refine lx2v4 s0.75 no projection | native 720p):
+  - `review/uw_3up_zoom_halfspeed_probe.mp4`, `review/tex_3up_zoom_halfspeed_probe.mp4` (actor-tracked 560 px crops)
+  - `review/{uw,tex}_3up_full_halfspeed_probe.mp4` (full frames)
+- Zoom strips: `zoom_{uw,tex}_probe.png (deliverables copy)`. Rows: post, s0.45 LP3, s0.75 LP3 f75, s0.75 none, native.

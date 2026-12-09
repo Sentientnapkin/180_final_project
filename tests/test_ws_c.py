@@ -62,6 +62,8 @@ def test_lam_schedule():
     lam = [ws_c.lam_schedule(k, 18, 1.0) for k in range(1, 19)]
     assert lam[0] == 1.0 and lam[9] == 0.0 and all(a >= b for a, b in zip(lam, lam[1:]))
 
+    assert np.allclose([ws_c.lam_schedule(k, 4, 1.0, 0.75) for k in range(1, 5)], [1.0, 2 / 3, 1 / 3, 0.0])
+
 
 def test_lx2v4_sigmas():
     s = ws_c.lx2v4_sigmas(1.0)
@@ -77,6 +79,7 @@ def test_run_meta_and_tag():
     j = {"preset": "full40", "cfg": 2.5, "s0": 0.3, "lp_sigma": 3.0}
     assert ws_c.tag(j) == "f40c25_s30_lp3"
     assert ws_c.tag({"preset": "lx2v4", "s0": 0.45, "lp_sigma": None}) == "lx_s45_none"
+    assert ws_c.tag({"preset": "lx2v4", "s0": 0.7, "lp_sigma": 3.0, "lam_frac": 0.75}) == "lx_s70_lp3f75"
 
 
 if __name__ == "__main__":
