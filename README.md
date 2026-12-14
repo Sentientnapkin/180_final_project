@@ -6,6 +6,8 @@ generating from scratch, and how to **evaluate** morphs with metrics that don't 
 
 **Results for slides:** see [`deliverables/README.md`](deliverables/README.md) (speed findings, evaluation, progress report).
 
+**Project webpage:** [`website/index.html`](website/index.html) walks through every stage, from the proposal to the final results, with videos.
+
 ## Repository layout
 
 | Path | What it is |
@@ -17,6 +19,7 @@ generating from scratch, and how to **evaluate** morphs with metrics that don't 
 | `scripts/eval_bench/` | Method-independent evaluation: fixed R1/R2/R3 regions, calibrated CLIP trajectory, timing/schedule error, single-body heuristic, 4-bucket swap VLM, conjunctive pass schema, Exp 1 stress test, blinded human rater app |
 | `tests/` | Unit tests (`python tests/test_<name>.py`; no pytest required) |
 | `deliverables/` | Curated write-ups and figures (no videos) |
+| `website/` | Project webpage: the whole process from proposal to results, with videos and GIFs. Open `website/index.html` |
 | `docs/` | Older stage docs and the morph-study handoff |
 | `skills/` | Agent skill notes |
 
