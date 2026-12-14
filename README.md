@@ -2,7 +2,7 @@
 
 **A UC Berkeley CS 180 research project on controlled person-to-animal video morphing**
 
-[Project walkthrough](website/index.html) · [Beach showcase](website/media/video/beach/beach_hero_720p.mp4) · [Football reel](website/media/video/football/football_reel.mp4) · [Benchmark](deliverables/eval/FAIR_BASELINES.md) · [Research reports](deliverables/README.md)
+[Project website](https://sentientnapkin.github.io/180_final_project/website/) · [Beach showcase](website/media/video/beach/beach_hero_720p.mp4) · [Football reel](website/media/video/football/football_reel.mp4) · [Benchmark](deliverables/eval/FAIR_BASELINES.md) · [Research reports](deliverables/README.md)
 
 ## Overview
 
