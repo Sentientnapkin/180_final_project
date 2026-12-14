@@ -1,60 +1,81 @@
-# Person → Animal Video Morph (CS 180 final project)
+# Dynamic Animal Transformations
 
-Turn a person in a real video into an animal (and back) with a temporally controlled, single-body transformation, while
-keeping the rest of the footage untouched. We then study how to make it **faster by reusing earlier work** instead of
-generating from scratch, and how to **evaluate** morphs with metrics that don't share our method's blind spots.
+**A UC Berkeley CS 180 research project on controlled person-to-animal video morphing**
 
-**Results for slides:** see [`deliverables/README.md`](deliverables/README.md) (speed findings, evaluation, progress report).
+[Project walkthrough](website/index.html) · [Beach showcase](website/media/video/beach/beach_hero_720p.mp4) · [Football reel](website/media/video/football/football_reel.mp4) · [Benchmark](deliverables/eval/FAIR_BASELINES.md) · [Research reports](deliverables/README.md)
 
-**Project webpage:** [`website/index.html`](website/index.html) walks through every stage, from the proposal to the final results, with videos.
+## Overview
 
-## Repository layout
+Can a runner turn into a lion over several frames, keep moving as a single body, and return to human form while the original beach scene stays in place? We study this problem on existing beach and football footage. The project includes a classical morphing pipeline, a controlled video diffusion pipeline, and an evaluation protocol for checking when the transformation happens and what stays intact around it.
 
-| Path | What it is |
-|---|---|
-| `morph/stage1..5`, `scripts/stage*_*.py` | Classical pipeline (segmentation + clean plate, tracking, warping, compositing). Docs: [`docs/CLASSICAL_STAGES_AND_STUDY.md`](docs/CLASSICAL_STAGES_AND_STUDY.md) |
-| `scripts/*.py` (top level) | Diffusion morph pipeline on Wan2.1-VACE 14B: task/region builders, Qwen-Image-Edit keyframes (`build_keyframes_qwen.py`), envelope masks (`morph_envelope.py`), latent anchoring (`latent_anchoring.py`), anchored renders (`run_vace_anchored.py`, `run_chained_morph.py`), background preservation, the True Morph Gate (`true_morph_gate.py`) and the pairwise VLM ranker (`pairwise_vlm_rank.py`) |
-| `scripts/football/` | Football highlight reel: real game plays where the ball carrier morphs into the team's mascot. One-command pipeline `fb_pipeline.py`; anti-rider plate fill `fb_plate_fill.py`; 720p compositing `fb_720.py`; two-subject layering `fb_layer.py` |
-| `scripts/speed/` | Speed research: persistent engine, reuse matrix (step caching, CFG truncation, distillation LoRA, parallel segments, compile, frame reuse) and benchmarks |
-| `scripts/eval_bench/` | Method-independent evaluation: fixed R1/R2/R3 regions, calibrated CLIP trajectory, timing/schedule error, single-body heuristic, 4-bucket swap VLM, conjunctive pass schema, Exp 1 stress test, blinded human rater app |
-| `tests/` | Unit tests (`python tests/test_<name>.py`; no pytest required) |
-| `deliverables/` | Curated write-ups and figures (no videos) |
-| `website/` | Project webpage: the whole process from proposal to results, with videos and GIFs. Open `website/index.html` |
-| `docs/` | Older stage docs and the morph-study handoff |
-| `skills/` | Agent skill notes |
+The native 720p beach showcase follows a runner through a human → lion → human sequence. The lion has visible paw motion, and the identity changes still read as cuts. The [half-speed comparison](website/media/video/beach/beach_480_vs_720.mp4) pairs it with the earlier 480p result. The football reel tests the forward transformation on ball carriers in broadcast footage, where camera motion and other players make background preservation harder. The linked clips are existing experiment outputs.
 
-Experiment outputs (videos, bundles, tensors; ~36 GB) live outside the repo in `morph_runs/` on the cluster.
+## Method
 
-## Main findings (details in `deliverables/`)
+1. **Isolate the subject.** Track the person, define a spatial region for the transformation, and build a clean plate behind the subject.
+2. **Specify the transition.** Use keyframes to define the endpoints and intermediate poses. A time-varying mask sets where and when the edit can expand from the human silhouette toward the animal.
+3. **Render and composite.** Chain anchored Wan2.1-VACE segments, harmonize overlaps, and composite the edited region back into the source footage. The [classical pipeline](docs/CLASSICAL_STAGES_AND_STUDY.md) studies the same problem with landmark warping, texture transfer, and flow-guided propagation.
 
-- **Quality:**
-  - The return "snap" was a latent-anchoring off-by-one.
-  - "Riders" (a second body on the animal) came from leaving a blank human-shaped region during the animal phase; filling it with the clean plate removed them (8/12 → 0/12 seeds).
-  - Crumpling was fixed with an intermediate rearing or crouching keyframe and a slower envelope.
-  - Player → animal transitions were the most reliable.
-- **Speed:**
-  - Up to 12.3× faster renders (4-step lightx2v LoRA + parallel segments + `torch.compile`); 5.4× with near-identical output (MagCache + early-only CFG + parallel + compile).
-  - Reusing work across *denoising steps* works; reusing it across *frames* fails, because Wan packs 4 frames per latent.
-  - On a football shot, diffusion is 17× faster, but cold start end-to-end is only 1.9× faster (upstream SAM 2, plate and keyframe stages dominate).
-  - Fast previews don't predict which seeds are best at full quality (Spearman ρ ≈ 0.06), but they often make better finals than the 40-step renders.
-- **Evaluation:**
-  - Only the single-body heuristic catches riders and cross-dissolves.
-  - CLIP rates riders as full animals and misses head-only morphs.
-  - The VLM judge is position-biased and should not be a gate.
-  - In existing outputs, 0/18 baseline clips pass vs. 2/4 for our final beach pipeline (small sample).
+[Algorithm details](deliverables/next_gen/ALGORITHMS.md) · [Failure analysis and fixes](deliverables/next_gen/MECHANISMS.md)
 
-## Runtime
+## Results
 
-GPU jobs use the pinned runtime: `source scripts/env_gpu.sh <gpu_id>` then `$RT <script>` (sets per-GPU caches, offline HF cache).
-Requirements: `requirements.txt` (classical), `requirements-study.txt` (diffusion study).
+### Morph quality
 
-Examples:
+Filling the space vacated by the runner with the clean plate reduced rider artifacts from 8 of 12 seeds to 0 of 12 in one earlier ablation. The broader benchmark still found ghosting and two-body handoffs.
+
+The benchmark covers the beach round trip and two football clips. Its checks cover endpoint identity, transition timing, single-body continuity, and preservation outside the edit region. Manual inspection catches failures that the automatic checks miss. The separate [blinded rating protocol](deliverables/eval/CALIBRATION_AND_HUMAN_PROTOCOL.md) was built, with rater data collection deferred.
+
+| Experiment | Observation |
+| --- | --- |
+| Beach round trip, distilled pipeline (B5) | 3 of 4 seeds passed the automatic checks. Review found a ghosted runner in one of those passes, leaving 2 of 4 clean passes. |
+| Football, distilled pipeline (B5) | Both tested clips showed two-body or dissolve artifacts in 2 of 4 seeds each. |
+| Editor benchmark | 0 of 72 Track 1 outputs passed the strict schema across six settings, three tasks, and four seeds. This track includes Lucy-Edit 1.1, Ditto, per-frame Qwen, and newer Wan2.2-VACE-Fun runs with matched conditioning. |
+
+The [benchmark report](deliverables/eval/FAIR_BASELINES.md) records the conditioning per arm, raw and post-composited scores, and visual findings. The [earlier baseline study](deliverables/eval/BASELINE_COMPARISON.md) covers FLF2V and VACE configurations. The [study handoff](docs/MORPH_STUDY_HANDOFF.md#study-design-and-rules) documents the VideoControlNet implementation check and the separate, incomplete paired study of the agent skill.
+
+### Render speed
+
+On one 49-frame, 832 × 480 beach sequence, the warm 40-step reference took 258 seconds on one GPU. Parallel configurations below used three GPUs. LPIPS measures perceptual distance from the reference render.
+
+| Configuration | Render time | Speedup | LPIPS |
+| --- | ---: | ---: | ---: |
+| 40-step reference | 258 s | 1.0× | Reference |
+| MagCache, early CFG, parallel segments, and compile | 47.7 s | 5.4× | 0.034 |
+| 4-step lightx2v, parallel segments, and compile | 21.0 s | 12.3× | 0.10 |
+
+![Existing beach benchmark plot of render speedup and LPIPS relative to the 40-step reference](deliverables/speed/speed_vs_lpips.png)
+
+For the measured Cal football shot, the distilled renderer was 17.1× faster after warmup and 1.88× faster end to end from a cold start. In a separate 24-seed study, the 4-step preview and 40-step render rankings had Spearman ρ ≈ 0.06. Faster rendering made iteration cheaper, but preview rankings were unreliable for choosing seeds for a 40-step final.
+
+[Speed experiments](deliverables/speed/FINDINGS.md) · [Football timings](deliverables/speed/football_speed_RESULTS.md) · [Preview vs. final](deliverables/speed/phase4_preview_vs_final.md)
+
+## Explore and reproduce
+
+Serve the existing project website locally and open [localhost:8000](http://localhost:8000).
+
 ```bash
-source scripts/env_gpu.sh 0
-$RT scripts/football/fb_pipeline.py --shot cal_hl1_81w --gpu 0 --seeds 12      # one football shot end to end
-$RT scripts/speed/run_matrix.py --help                                          # speed reuse matrix
-$RT scripts/eval_bench/score.py --help                                          # score a clip with the eval bench
-python3 scripts/eval_bench/serve_rater.py serve --port 8765                     # blinded human rating app
+python3 -m http.server 8000 --directory website
 ```
 
-No paid APIs are required. (One early experiment used the Gemini API; see `deliverables/reports/GEMINI_USAGE.md`.)
+The classical tools use [requirements.txt](requirements.txt). The diffusion and evaluation tools also use [requirements-study.txt](requirements-study.txt), cached model weights, and prepared assets. On the study cluster, [env_gpu.sh](scripts/env_gpu.sh) selects the GPU and pinned runtime.
+
+```bash
+source scripts/env_gpu.sh 0
+"$RT" scripts/football/fb_pipeline.py --help
+"$RT" scripts/speed/run_matrix.py --help
+"$RT" scripts/eval_bench/score.py --help
+```
+
+| Directory | Contents |
+| --- | --- |
+| [morph/](morph/) | Classical segmentation, tracking, warping, and compositing |
+| [scripts/football/](scripts/football/) | Shot preparation, plate fill, staged rendering, and 720p compositing |
+| [scripts/eval_bench/](scripts/eval_bench/) | Baselines, scoring, and blinded human rating tools |
+| [scripts/speed/](scripts/speed/) | Persistent rendering and speed experiments |
+| [deliverables/](deliverables/) | Reports, benchmark tables, and figures |
+| [website/](website/) | Project walkthrough and selected media |
+
+## Data and credits
+
+The repository includes selected clips, reports, and figures. The available research backup requires access to the [private Hugging Face bucket](https://huggingface.co/buckets/SentientNapkin/cs180-morph-project-backup). See the [project credits](website/index.html#credits) for footage sources, usage terms, and prior work.
