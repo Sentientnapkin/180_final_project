@@ -75,6 +75,11 @@
     body's <em>shape</em>:
   </p>
 
+  <figure class="wide clip" id="beach-showcase">
+    <video src="media/video/beach/beach_round2_s11_480p.mp4" muted playsinline controls preload="metadata"></video>
+    <figcaption>Beach runner &rarr; lion &rarr; runner. Round 2 seed 11 at 480p was the cleanest beach result in our visual review. <a href="#beach-comparisons">Compare the other finalists</a>.</figcaption>
+  </figure>
+
   <figure class="wide">
     <img src="media/img/s7_beach_seeds.jpg" alt="Six seeds of the generative beach runner to lion and back morph" />
     <figcaption>Runner &rarr; lion &rarr; runner with the generative pipeline (Wan2.1-VACE 14B with our keyframes, anchoring and envelopes). Each row is one random seed; the label says whether it passed our strict evaluation.</figcaption>
@@ -421,17 +426,32 @@
 
   <figure class="wide">
     <img src="media/img/s7_schedule_beach.jpg" alt="Beach morph strip" />
-    <figcaption>Runner &rarr; lion &rarr; runner as one continuous body. The three rows use the same seed with the morph scheduled early, centred and late, which shows we can control the timing.</figcaption>
+    <figcaption>The three rows use the same beach seed with the morph scheduled early, centred and late.</figcaption>
   </figure>
+
+  <h3 id="beach-comparisons">Beach finalists</h3>
+  <p>
+    <a href="#beach-showcase">Round 2 seed 11</a> has several frames of visible change through the head and body. It was the cleanest beach result in our
+    <a href="https://github.com/Sentientnapkin/180_final_project/blob/main/deliverables/eval/FOOTBALL_FINALS.md#beach-720p-audit-no-new-renders">720p audit</a>.
+    The alternatives below show where the lion still picks up clothing, a second silhouette, or a cut.
+  </p>
 
   <div class="grid-2 wide">
     <figure>
-      <video src="media/video/beach/beach_hero_720p.mp4" muted loop playsinline controls preload="metadata"></video>
-      <figcaption>Native 720p beach showcase. The lion has visible paw motion; the identity changes still read as cuts.</figcaption>
+      <video src="media/video/beach/beach_round2_s23_720p.mp4" muted playsinline controls preload="metadata"></video>
+      <figcaption>Round 2 seed 23, native 720p. It narrowly passed the audit gate at 720p, and the lion still shows some of the runner's hoodie.</figcaption>
+    </figure>
+    <figure>
+      <video src="media/video/beach/beach_wave4_s1_480p.mp4" muted playsinline controls preload="metadata"></video>
+      <figcaption>Wave 4 seed 1, 480p. The top-ranked eligible Wave 4 result has a brief smear going into the lion and an abrupt return.</figcaption>
+    </figure>
+    <figure>
+      <video src="media/video/beach/beach_hero_720p.mp4" muted playsinline controls preload="metadata"></video>
+      <figcaption>Wave 4 seed 3, native 720p. The lion has visible paw motion, and the return reads as a cut.</figcaption>
     </figure>
     <figure>
       <video src="media/video/beach/beach_480_vs_720.mp4" muted playsinline controls preload="metadata"></video>
-      <figcaption>Wave 4 480p leader and 720p showcase side by side at half speed.</figcaption>
+      <figcaption>Wave 4 seed 1 at 480p and seed 3 at 720p, side by side at half speed.</figcaption>
     </figure>
   </div>
 </section>
