@@ -18,6 +18,9 @@
 <nav class="breadcrumb"><a href="https://github.com/Sentientnapkin/180_final_project">&larr; Project repository</a></nav>
 
 <main>
+  <div class="intro">
+  <h2 id="idea"><span class="stage-label">Overview</span>The main idea</h2>
+
 
   <figure>
     <video src="media/video/s6_woman_to_lion_v3.mp4" autoplay muted loop playsinline controls></video>
@@ -37,6 +40,8 @@
     question from our proposal: <strong>is it faster to reuse earlier work than to render every frame from scratch, and what does it cost in quality?</strong>
     This page walks through every stage in the order we did it.
   </p>
+
+  </div>
 
   <div class="toc">
     <strong>Timeline</strong>
@@ -58,6 +63,7 @@
     </ol>
   </div>
 
+  <section class="stage" aria-labelledby="proposal">
   <!-- ===================================================== -->
   <h2 id="proposal"><span class="stage-label">Start</span>The proposal</h2>
 
@@ -77,7 +83,9 @@
     <li>Consecutive frames are nearly identical, so <strong>reuse the previous frame's points and output</strong> as a starting point instead of rebuilding each frame. We expected this to cut flicker and render time.</li>
     <li>Judge success mostly by eye (seamless, believable, cool) and measure render time.</li>
   </ul>
+  </section>
 
+  <section class="stage" aria-labelledby="stage1">
   <!-- ===================================================== -->
   <h2 id="stage1"><span class="stage-label">Stage 1</span>Face morph on video, and making it fast</h2>
 
@@ -132,7 +140,9 @@
     <em>frames</em> doubled speed again but visibly lost quality during the transition, because optical flow can't predict
     a face that is changing shape.</p>
   </div>
+  </section>
 
+  <section class="stage" aria-labelledby="stage2">
   <!-- ===================================================== -->
   <h2 id="stage2"><span class="stage-label">Stage 2</span>Real footage</h2>
 
@@ -171,7 +181,9 @@
     optical flow costs more than rendering a small face. The look was the real problem: only the face became a cat, so the
     hair and head outline stayed human.</p>
   </div>
+  </section>
 
+  <section class="stage" aria-labelledby="stage3">
   <!-- ===================================================== -->
   <h2 id="stage3"><span class="stage-label">Stage 3</span>The whole head</h2>
 
@@ -207,7 +219,9 @@
     because it shows the real wall instead of a smear. The main limit: when a head turns far to the side, a single front-facing
     animal photo has nothing to show.
   </p>
+  </section>
 
+  <section class="stage" aria-labelledby="stage4">
   <!-- ===================================================== -->
   <h2 id="stage4"><span class="stage-label">Stage 4</span>The whole body, over whole videos</h2>
 
@@ -246,7 +260,9 @@
     3-of-4 generated, but fast head turns show softening and a pop when the next real render arrives. Our recommendation for
     final renders: reuse analysis and generate 1 in 2 frames by interpolation.</p>
   </div>
+  </section>
 
+  <section class="stage" aria-labelledby="stage5">
   <!-- ===================================================== -->
   <h2 id="stage5"><span class="stage-label">Stage 5</span>v2: making it look right</h2>
 
@@ -277,7 +293,9 @@
     We also added a handheld <strong>jogging</strong> clip, the closest we could get to the proposal's runner. It exposed v2's worst
     problems: the shirt pattern showed through the fur, and the fur read as a pasted texture.
   </p>
+  </section>
 
+  <section class="stage" aria-labelledby="stage6">
   <!-- ===================================================== -->
   <h2 id="stage6"><span class="stage-label">Stage 6</span>v3: example-based synthesis</h2>
 
@@ -323,7 +341,9 @@
     here reuse buys coherence more than speed. And we hit the ceiling of the classical approach: the animal always has the
     <strong>person's silhouette</strong>, and one front-facing photo can't show a head turned away. Changing the body's shape needed a generative model.</p>
   </div>
+  </section>
 
+  <section class="stage" aria-labelledby="stage7">
   <!-- ===================================================== -->
   <h2 id="stage7"><span class="stage-label">Stage 7</span>Going generative: video diffusion</h2>
 
@@ -369,7 +389,9 @@
     <img src="media/img/s7_schedule_beach.jpg" alt="Beach morph strip" />
     <figcaption>Runner &rarr; lion &rarr; runner as one continuous body. The three rows use the same seed with the morph scheduled early, centred and late, which shows the timing can be controlled.</figcaption>
   </figure>
+  </section>
 
+  <section class="stage" aria-labelledby="stage8">
   <!-- ===================================================== -->
   <h2 id="stage8"><span class="stage-label">Stage 8</span>Reuse for speed, part 2: diffusion</h2>
 
@@ -417,7 +439,9 @@
     <img src="media/img/s8_interactive_speed.png" alt="Cold start and interactive re-morph timing" />
     <figcaption>Top: cold start, sequential vs. parallel. Bottom: changing the schedule or the species of an existing shot with the models already loaded.</figcaption>
   </figure>
+  </section>
 
+  <section class="stage" aria-labelledby="stage9">
   <!-- ===================================================== -->
   <h2 id="stage9"><span class="stage-label">Stage 9</span>Football highlight reel</h2>
 
@@ -464,7 +488,9 @@
     <img src="media/img/s9_football_finals.jpg" alt="Frame strips of the four football final shots" />
     <figcaption>Frames from the four shots (Texas, Penn State, Washington, Cal), two candidate renders each. Numbers are frame indices.</figcaption>
   </figure>
+  </section>
 
+  <section class="stage" aria-labelledby="stage10">
   <!-- ===================================================== -->
   <h2 id="stage10"><span class="stage-label">Stage 10</span>How do you grade a morph?</h2>
 
@@ -501,7 +527,9 @@
     Checking by hand corrects even that: one of those passes has a brief ghosted double, so 2/4 are clean. Automatic single-body
     detection isn't reliable yet, so hand checks stay the final authority.</p>
   </div>
+  </section>
 
+  <section class="closing" aria-labelledby="gifs">
   <!-- ===================================================== -->
   <h2 id="gifs">GIF gallery</h2>
 
@@ -519,7 +547,9 @@
     <figure><a href="media/gif/jogger_to_wolf_full_body.gif"><img src="media/gif/jogger_to_wolf_full_body.gif" alt="Jogger &rarr; wolf, v2 whole body" loading="lazy" /></a><figcaption>Jogger &rarr; wolf, v2 whole body. <a href="media/gif/jogger_to_wolf_full_body.gif">Open GIF</a></figcaption></figure>
     <figure><a href="media/gif/frame_generation_compare.gif"><img src="media/gif/frame_generation_compare.gif" alt="Render every frame vs. generated frames (Stage 4)" loading="lazy" /></a><figcaption>Render every frame vs. generated frames (Stage 4). <a href="media/gif/frame_generation_compare.gif">Open GIF</a></figcaption></figure>
   </div>
+  </section>
 
+  <section class="closing" aria-labelledby="lessons">
   <!-- ===================================================== -->
   <h2 id="lessons">What we learned</h2>
 
@@ -539,7 +569,9 @@
     <li>Classical methods hit a hard ceiling. The animal can't have a different silhouette from the person, and a single photo can't show a turned head. Generative models break through that ceiling but bring their own failure modes (riders, doubles, crumpling) that need new kinds of evaluation.</li>
     <li>Measure what you care about. Off-the-shelf metrics (CLIP, VBench-style scores, a VLM judge) reward clips that change little. We had to build checks that look for a single body changing gradually and on time.</li>
   </ul>
+  </section>
 
+  <section class="closing" aria-labelledby="credits">
   <!-- ===================================================== -->
   <h2 id="credits">Credits and references</h2>
 
@@ -570,6 +602,7 @@
     <a href="../scripts/football/">scripts/football/</a>, <a href="../scripts/speed/">scripts/speed/</a> and
     <a href="../scripts/eval_bench/">scripts/eval_bench/</a>), and the full write-ups are in <a href="../deliverables/README.md">deliverables/</a>.
   </p>
+  </section>
 
 </main>
 
