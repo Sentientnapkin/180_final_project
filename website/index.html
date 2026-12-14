@@ -4,114 +4,137 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Dynamic Animal Transformations | CS180 Final Project</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400&display=swap" />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
 
-<header>
-  <div class="wrap">
-    <h1>Dynamic Animal Transformations</h1>
-    <p>CS180 final project: turning a person in a video into an animal, and making it fast by reusing earlier work.</p>
+<nav class="topbar">
+  <a class="home" href="https://github.com/Sentientnapkin/180_final_project">CS180 Final Project</a>
+  <a href="#contents">Contents</a>
+</nav>
+
+<article>
+
+<header class="post-header">
+  <p class="kicker">CS180 &middot; Final project</p>
+  <h1>Dynamic Animal Transformations</h1>
+  <p class="dek">How we turned a running person into a lion, first with triangles and patches on a laptop CPU, then with a 14-billion-parameter video model, and what we learned about making it fast by reusing earlier work.</p>
+  <div class="byline">
+    <p class="authors">By E Harrison, Pravin Rajah, Sebastian Vargas and Nishanth Alb Kairamkonda</p>
+    <p class="meta"><time datetime="2026-12-14">December 14, 2026</time> &middot; 18 min read</p>
   </div>
 </header>
 
-<nav class="breadcrumb"><a href="https://github.com/Sentientnapkin/180_final_project">&larr; Project repository</a></nav>
+<figure class="wide clip" id="final-video">
+  <video src="media/video/football/football_reel.mp4" muted playsinline controls preload="metadata"></video>
+  <p class="clip-missing" hidden>Reel not added yet: <code>media/video/football/football_reel.mp4</code></p>
+  <figcaption>The final video: our football highlight reel. In each play the ball carrier turns into their team's mascot (or the mascot turns back into the player). <a href="#stage9">How we made it</a>.</figcaption>
+</figure>
 
-<main>
-  <div class="intro">
-  <h2 id="idea"><span class="stage-label">Overview</span>The main idea</h2>
+<section aria-labelledby="proposal">
+  <h2 id="proposal">Where it started</h2>
 
+  <p class="lede">
+    Remember the covers of the <em>Animorphs</em> books, where a kid turns into an animal one panel at a time? Or the wolf
+    transformation in <em>The Twilight Saga: New Moon</em>? That was our starting point. We wanted a video where someone is running
+    and, partway through, turns into an animal.
+  </p>
+  <p>
+    In Project 3 we morphed between faces, but only on still images: mark matching points, triangulate, find the affine transform
+    of every triangle and interpolate over time. That approach has two problems on video. First, on a moving person you'd have to
+    re-mark the points on every single frame. Second, it works best between similar things (a person and a cat face), not between
+    very different shapes.
+  </p>
+  <p>So our proposal had four ideas:</p>
+  <ul>
+    <li>Let a face tracker find the person's points on every frame. Mark the animal's points <strong>once</strong>, and drive them with the person's head motion and expression.</li>
+    <li>Change parts of the face at different times: ears first, then eyes, nose and mouth.</li>
+    <li>Since consecutive frames are nearly identical, <strong>reuse the previous frame's points and output</strong> instead of rebuilding each frame from scratch. We expected this to cut both flicker and render time.</li>
+    <li>Judge success mostly by eye (is it seamless, believable, cool?) and measure render time.</li>
+  </ul>
+</section>
+
+<section aria-labelledby="idea">
+  <h2 id="idea">The short version</h2>
+
+  <p>
+    The project ended up in two big phases. First we built it the CS180 way: track the face, morph a triangle mesh, warp and blend,
+    then grow fur and synthesise texture. That got us here, running on a 4-core CPU with no GPU:
+  </p>
 
   <figure>
     <video src="media/video/s6_woman_to_lion_v3.mp4" autoplay muted loop playsinline controls></video>
-    <figcaption>Woman &rarr; lion with our classical pipeline (v3: landmark morph + example-based fur synthesis + flow-guided propagation). Left: input. Right: result. Runs on a 4-core CPU, no GPU.</figcaption>
+    <figcaption>Woman &rarr; lion with our classical pipeline (landmark morph, example-based fur synthesis and flow-guided propagation). Left: input. Right: result.</figcaption>
   </figure>
 
-  <figure>
+  <p>
+    But a mesh can only bend the person's outline, never change it. So we moved to a video diffusion model, which can change the
+    body's <em>shape</em>:
+  </p>
+
+  <figure class="wide">
     <img src="media/img/s7_beach_seeds.jpg" alt="Six seeds of the generative beach runner to lion and back morph" />
     <figcaption>Runner &rarr; lion &rarr; runner with the generative pipeline (Wan2.1-VACE 14B with our keyframes, anchoring and envelopes). Each row is one random seed; the label says whether it passed our strict evaluation.</figcaption>
   </figure>
 
   <p>
-    We set out to make a video where someone runs, and partway through, turns into an animal, like the covers of the
-    <em>Animorphs</em> books. The project went through two big phases. First we built it the CS180 way: track the face,
-    morph a triangle mesh, warp and blend, and then grow fur and synthesise texture. Then we moved to a video diffusion model,
-    which can change the body's <em>shape</em>, something the classical pipeline never could. In both phases we asked the
-    question from our proposal: <strong>is it faster to reuse earlier work than to render every frame from scratch, and what does it cost in quality?</strong>
-    This page walks through every stage in the order we did it.
+    Through both phases we kept asking the question from our proposal: <strong>is it faster to reuse earlier work than to render
+    every frame from scratch, and what does it cost in quality?</strong> The rest of this post walks through what we tried, in the
+    order we tried it.
   </p>
 
-  </div>
-
-  <div class="toc">
-    <strong>Timeline</strong>
+  <nav class="contents" id="contents" aria-label="Contents">
+    <p class="contents-title">In this post</p>
     <ol>
-      <li><a href="#proposal">The proposal</a></li>
       <li><a href="#stage1">Face morph on video, and making it fast</a></li>
       <li><a href="#stage2">Real footage</a></li>
       <li><a href="#stage3">The whole head</a></li>
       <li><a href="#stage4">The whole body, over whole videos</a></li>
-      <li><a href="#stage5">v2: making it look right</a></li>
-      <li><a href="#stage6">v3: example-based synthesis</a></li>
-      <li><a href="#stage7">Going generative: video diffusion</a></li>
-      <li><a href="#stage8">Reuse for speed, part 2: diffusion</a></li>
-      <li><a href="#stage9">Football highlight reel</a></li>
+      <li><a href="#stage5">Making it look right</a></li>
+      <li><a href="#stage6">Example-based synthesis</a></li>
+      <li><a href="#stage7">Going generative</a></li>
+      <li><a href="#stage8">Reuse for speed, part 2</a></li>
+      <li><a href="#stage9">The football highlight reel</a></li>
       <li><a href="#stage10">How do you grade a morph?</a></li>
-      <li><a href="#gifs">GIF gallery</a></li>
       <li><a href="#lessons">What we learned</a></li>
-      <li><a href="#credits">Credits and references</a></li>
     </ol>
-  </div>
+  </nav>
+</section>
 
-  <section class="stage" aria-labelledby="proposal">
-  <!-- ===================================================== -->
-  <h2 id="proposal"><span class="stage-label">Start</span>The proposal</h2>
-
-  <p>
-    Our inspiration was the <em>Animorphs</em> book covers and the wolf transformation in <em>The Twilight Saga: New Moon</em>.
-    Morphing between two faces is usually done on still images: mark matching points, triangulate, find the affine
-    transform of every triangle and interpolate over time (Project 3). That has two problems for video:
-  </p>
-  <ol>
-    <li>On a moving person you would have to re-mark the points on every frame.</li>
-    <li>It works best between similar objects (a person and a cat face), not between very different shapes.</li>
-  </ol>
-  <p>The plan was:</p>
-  <ul>
-    <li>A face tracker finds the person's points on every frame automatically. The animal's points are marked <strong>once</strong> and driven by the person's head motion and expression.</li>
-    <li>Change parts of the face at different times: ears first, then eyes, nose and mouth.</li>
-    <li>Consecutive frames are nearly identical, so <strong>reuse the previous frame's points and output</strong> as a starting point instead of rebuilding each frame. We expected this to cut flicker and render time.</li>
-    <li>Judge success mostly by eye (seamless, believable, cool) and measure render time.</li>
-  </ul>
-  </section>
-
-  <section class="stage" aria-labelledby="stage1">
-  <!-- ===================================================== -->
-  <h2 id="stage1"><span class="stage-label">Stage 1</span>Face morph on video, and making it fast</h2>
+<section aria-labelledby="stage1">
+  <p class="part">Part 1</p>
+  <h2 id="stage1">Face morph on video, and making it fast</h2>
 
   <p>
-    Before we had footage, we built a <strong>synthetic "running" clip</strong> from scikit-image's astronaut photo: the head bobs, sways,
-    tilts and zooms, the background pans, and there is sensor noise. Because we generated the motion, every frame has
-    ground-truth landmarks, so we could measure error and jitter exactly. The animal is scikit-image's <code>chelsea</code> cat.
+    Before we had any real footage, we faked some. We built a <strong>synthetic "running" clip</strong> from scikit-image's
+    astronaut photo: the head bobs, sways, tilts and zooms, the background pans, and we added sensor noise. Because we generated the
+    motion ourselves, every frame has ground-truth landmarks, so we could measure error and jitter exactly. Our animal was
+    scikit-image's <code>chelsea</code> cat.
   </p>
-  <ul>
-    <li><strong>Morph:</strong> MediaPipe Face Landmarker gives 33 points chosen to match animal features (eyes, brows, nose, mouth, jaw, plus forehead-side points that become ears). The cat's 33 points are marked once.</li>
-    <li>Each frame, the person's head motion (a similarity fit) and expression (the leftover point motion) are applied to the cat's points.</li>
-    <li>The shapes blend per vertex on a <strong>staggered schedule</strong>: ears, then eyes and brows, then nose, then mouth and jaw. Then we inverse-warp through the triangles and cross-dissolve inside a feathered face mask.</li>
-  </ul>
+  <p>
+    The morph works like this. MediaPipe's Face Landmarker gives us 33 points chosen to match animal features: eyes, brows, nose,
+    mouth, jaw, plus points at the sides of the forehead that become ears. We mark the cat's 33 points once. On each frame we take
+    the person's head motion (a similarity fit) and expression (whatever point motion is left over) and apply them to the cat's
+    points. The shapes then blend per vertex on a <strong>staggered schedule</strong>: ears, then eyes and brows, then nose, then
+    mouth and jaw. Finally we inverse-warp through the triangles and cross-dissolve inside a feathered face mask.
+  </p>
 
-  <figure>
+  <figure class="wide">
     <img src="media/img/s1_synthetic_morph_strip.jpg" alt="Synthetic clip morphing from the astronaut to the cat" />
     <figcaption>The staggered morph on the synthetic clip: the ears go first, then the eyes, nose and mouth.</figcaption>
   </figure>
 
-  <h3>Per-frame rendering vs. reuse</h3>
+  <h3>Rendering every frame vs. reusing the last one</h3>
   <p>
-    We then timed 15 variants on the 120-frame clip. "A" variants render every frame from scratch. "T" variants reuse
-    something from the previous frame: its landmarks (T1, T2) or its rendered output (T3, T4).
+    With a working morph, we could test the proposal's big idea. We timed 15 variants on the 120-frame clip. The "A" variants render
+    every frame from scratch. The "T" variants reuse something from the previous frame: its landmarks (T1, T2) or its rendered
+    output (T3, T4).
   </p>
 
-  <div class="grid-2">
+  <div class="grid-2 wide">
     <figure><img src="media/img/s1_speed.png" alt="Speed per technique" /><figcaption>Milliseconds per frame for each technique.</figcaption></figure>
     <figure><img src="media/img/s1_speed_vs_quality.png" alt="Speed vs quality" /><figcaption>Speed vs. quality (PSNR against the renderer fed ground-truth landmarks).</figcaption></figure>
   </div>
@@ -133,31 +156,30 @@
     <figcaption>The main variants side by side on the synthetic clip.</figcaption>
   </figure>
 
-  <div class="callout">
-    <p><strong>What we learned.</strong> The renderer, not the face tracker, was the bottleneck. A fixed triangulation, one vectorised
+  <aside class="takeaway">
+    <p class="takeaway-label">The takeaway</p>
+    <p>The surprise was that the renderer, not the face tracker, was the bottleneck. A fixed triangulation, one vectorised
     remap and warping only the face box took us from 5 to 30 fps with identical output. Reusing the previous frame's
     <em>points</em> was a free win, just as the proposal guessed: faster <em>and</em> half the jitter. Reusing rendered
     <em>frames</em> doubled speed again but visibly lost quality during the transition, because optical flow can't predict
     a face that is changing shape.</p>
-  </div>
-  </section>
+  </aside>
+</section>
 
-  <section class="stage" aria-labelledby="stage2">
-  <!-- ===================================================== -->
-  <h2 id="stage2"><span class="stage-label">Stage 2</span>Real footage</h2>
+<section aria-labelledby="stage2">
+  <p class="part">Part 2</p>
+  <h2 id="stage2">Real footage</h2>
 
   <p>
-    Next we reran everything on three real clips from Intel's CC-BY sample-videos collection: a man and a woman turning,
-    tilting and nodding their heads, and a woman walking up to the camera. They are 768&times;432 at only 12 fps, so frames
-    jump more than in our own 30 fps footage would, which makes it a harder test for anything that reuses previous frames.
-    There's no ground truth here, so the reference is "run the detector on every frame", and we measured
-    <strong>landmark shake</strong> (frame-to-frame acceleration of the points).
+    Synthetic clips are polite. Real ones aren't. Next we reran everything on three real clips from Intel's CC-BY sample-videos
+    collection: a man and a woman turning, tilting and nodding their heads, and a woman walking up to the camera. They're
+    768&times;432 at only 12 fps, so the frames jump more than 30 fps footage would, which makes this a harder test for anything that
+    reuses previous frames. With no ground truth, our reference became "run the detector on every frame", and we measured
+    <strong>landmark shake</strong> (the frame-to-frame acceleration of the points).
   </p>
 
-  <div class="stack">
-    <figure><img src="media/img/s2_male_cat_strip.jpg" alt="Man to cat face morph" /><figcaption>Head turns: man &rarr; cat.</figcaption></figure>
-    <figure><img src="media/img/s2_walk_cat_strip.jpg" alt="Walking woman to cat face morph" /><figcaption>Walk-up: woman &rarr; cat.</figcaption></figure>
-  </div>
+  <figure class="wide"><img src="media/img/s2_male_cat_strip.jpg" alt="Man to cat face morph" /><figcaption>Head turns: man &rarr; cat.</figcaption></figure>
+  <figure class="wide"><img src="media/img/s2_walk_cat_strip.jpg" alt="Walking woman to cat face morph" /><figcaption>Walk-up: woman &rarr; cat.</figcaption></figure>
 
   <figure>
     <video src="media/video/s2_male_compare.mp4" autoplay muted loop playsinline controls></video>
@@ -174,32 +196,36 @@
   </table>
   </div>
 
-  <div class="callout">
-    <p><strong>What changed.</strong> With small faces, the face-box renderer is 12&ndash;17&times; faster than the naive one, and the
-    <em>detector</em> becomes the bottleneck. Reusing the previous frame's points then wins clearly: 120&ndash;180 fps and
-    15&ndash;20% less shake than detecting every frame. Generating in-between frames is now <em>slower</em>, because computing
-    optical flow costs more than rendering a small face. The look was the real problem: only the face became a cat, so the
-    hair and head outline stayed human.</p>
-  </div>
-  </section>
+  <aside class="takeaway">
+    <p class="takeaway-label">The takeaway</p>
+    <p>With small faces, the face-box renderer is 12&ndash;17&times; faster than the naive one, and now the <em>detector</em>
+    becomes the bottleneck. So reusing the previous frame's points wins clearly: 120&ndash;180 fps and 15&ndash;20% less shake than
+    detecting every frame. Generating in-between frames is now <em>slower</em>, because computing optical flow costs more than
+    rendering a small face. The real problem was the look: only the face became a cat, so the hair and head outline stayed human.</p>
+  </aside>
+</section>
 
-  <section class="stage" aria-labelledby="stage3">
-  <!-- ===================================================== -->
-  <h2 id="stage3"><span class="stage-label">Stage 3</span>The whole head</h2>
+<section aria-labelledby="stage3">
+  <p class="part">Part 3</p>
+  <h2 id="stage3">The whole head</h2>
 
   <p>
-    To change the whole head (hair, ears and outline) we switched to front-facing wolf and lion photos from the AFHQ dataset,
-    with the full head and mane visible. On each photo we marked the 33 face points plus <strong>7 head-outline points</strong>
-    (top of head, ear tips, sides, neck).
+    A cat face framed by human hair looks more like a mask than a transformation. To change the whole head (hair, ears and outline)
+    we switched to front-facing wolf and lion photos from the AFHQ dataset, with the full head and mane visible. On each photo we
+    marked the 33 face points plus <strong>7 head-outline points</strong>: the top of the head, ear tips, sides and neck.
   </p>
-  <ul>
-    <li><strong>Person:</strong> MediaPipe's multiclass segmenter gives a hair-and-face mask, and the 7 outline points are extrapolated from the face landmarks.</li>
-    <li><strong>Morph:</strong> 40 points. The silhouette cross-dissolves as well, so hair grows into ears or a mane while the face turns into a muzzle.</li>
-    <li><strong>Background:</strong> where the person's hair sticks out past the animal's head, we fill in the wall behind it.</li>
-    <li><strong>Fixes:</strong> the anchor ring rotates with the head so tilts don't fold triangles; a plain least-squares similarity fit replaced OpenCV's RANSAC fit, which sometimes picked a rotation 60&deg; off; and triangles are built on the average shape (the standard morphing trick) so neither end flips.</li>
-  </ul>
+  <p>
+    On the person's side, MediaPipe's multiclass segmenter gives a hair-and-face mask, and we extrapolate the 7 outline points from
+    the face landmarks. The morph now uses 40 points, and the silhouette cross-dissolves as well, so hair grows into ears or a mane
+    while the face turns into a muzzle. Where the person's hair sticks out past the animal's head, we fill in the wall behind it.
+  </p>
+  <p>
+    Getting this stable took a few fixes. The anchor ring now rotates with the head, so tilts don't fold triangles. A plain
+    least-squares similarity fit replaced OpenCV's RANSAC fit, which sometimes picked a rotation 60&deg; off. And we build the
+    triangles on the average shape (the standard morphing trick), so neither end flips.
+  </p>
 
-  <div class="stack">
+  <div class="grid-2 wide">
     <figure><video src="media/video/s3_male_fullhead_wolf.mp4" autoplay muted loop playsinline controls></video><figcaption>Man &rarr; wolf, full head.</figcaption></figure>
     <figure><video src="media/video/s3_female_fullhead_lion.mp4" autoplay muted loop playsinline controls></video><figcaption>Woman &rarr; lion, full head.</figcaption></figure>
   </div>
@@ -214,28 +240,29 @@
   </div>
 
   <p>
-    The segmenter was the new bottleneck (about 90 ms a frame). Reusing the previous mask cut that to about 13 ms with nearly
-    identical output (57&ndash;69 dB). Reusing the background from earlier frames also <em>looks</em> better than inpainting,
-    because it shows the real wall instead of a smear. The main limit: when a head turns far to the side, a single front-facing
-    animal photo has nothing to show.
+    The segmenter was the new bottleneck, at about 90 ms a frame. Reusing the previous mask cut that to about 13 ms with nearly
+    identical output (57&ndash;69 dB). Reusing the background from earlier frames also <em>looks</em> better than inpainting, because
+    it shows the real wall instead of a smear. The main limit: when a head turns far to the side, a single front-facing animal photo
+    has nothing to show.
   </p>
-  </section>
+</section>
 
-  <section class="stage" aria-labelledby="stage4">
-  <!-- ===================================================== -->
-  <h2 id="stage4"><span class="stage-label">Stage 4</span>The whole body, over whole videos</h2>
+<section aria-labelledby="stage4">
+  <p class="part">Part 4</p>
+  <h2 id="stage4">The whole body, over whole videos</h2>
 
   <p>
-    After the head morphs, <strong>fur spreads from the neck outward</strong> over the torso and arms, with a noisy, Animorphs-style
-    growth front. The fur is a patch of the animal photo, randomly tiled so it doesn't visibly repeat, and shaded with the
-    person's own lighting so folds and arms keep their shape. We then rendered <strong>every frame of all three clips
-    (4,310 frames)</strong> six ways, to test per-frame rendering vs. reuse over full-length videos.
+    Animorphs don't stop at the neck, so neither did we. After the head morphs, <strong>fur spreads from the neck outward</strong>
+    over the torso and arms, with a noisy, Animorphs-style growth front. The fur is a patch of the animal photo, randomly tiled so it
+    doesn't visibly repeat, and shaded with the person's own lighting so folds and arms keep their shape.
+  </p>
+  <p>
+    This was also our chance to test reuse properly, over full-length videos instead of short clips. We rendered <strong>every frame
+    of all three clips (4,310 frames)</strong> six different ways.
   </p>
 
-  <div class="stack">
-    <figure><img src="media/img/s4_male_fullbody_v1.jpg" alt="Man to wolf, whole body, v1" /><figcaption>v1 whole body: man &rarr; wolf.</figcaption></figure>
-    <figure><img src="media/img/s4_female_fullbody_v1.jpg" alt="Woman to lion, whole body, v1" /><figcaption>v1 whole body: woman &rarr; lion.</figcaption></figure>
-  </div>
+  <figure class="wide"><img src="media/img/s4_male_fullbody_v1.jpg" alt="Man to wolf, whole body, v1" /><figcaption>First whole-body version: man &rarr; wolf.</figcaption></figure>
+  <figure class="wide"><img src="media/img/s4_female_fullbody_v1.jpg" alt="Woman to lion, whole body, v1" /><figcaption>First whole-body version: woman &rarr; lion.</figcaption></figure>
 
   <div class="table-wrap">
   <table>
@@ -249,24 +276,27 @@
   </table>
   </div>
 
-  <figure style="max-width:620px">
+  <figure>
     <video src="media/video/s4_generation_compare.mp4" autoplay muted loop playsinline controls></video>
     <figcaption>Render every frame vs. generate 3 of every 4 frames from rendered ones (live and offline).</figcaption>
   </figure>
 
-  <div class="callout">
-    <p><strong>What we learned.</strong> Reusing <em>analysis</em> (tracking, masks, background) is the biggest win and costs almost
-    nothing visually: 6&ndash;7 &rarr; 15 fps. Generating frames from rendered ones adds another 1.7&ndash;2.8&times;, reaching real time at
-    3-of-4 generated, but fast head turns show softening and a pop when the next real render arrives. Our recommendation for
-    final renders: reuse analysis and generate 1 in 2 frames by interpolation.</p>
-  </div>
-  </section>
+  <aside class="takeaway">
+    <p class="takeaway-label">The takeaway</p>
+    <p>Reusing <em>analysis</em> (tracking, masks, background) is the biggest win, and it costs almost nothing visually:
+    6&ndash;7 &rarr; 15 fps. Generating frames from rendered ones adds another 1.7&ndash;2.8&times; and reaches real time when 3 of
+    every 4 frames are generated, but fast head turns show softening and a pop when the next real render arrives. For final renders
+    we'd reuse analysis and generate 1 in 2 frames by interpolation.</p>
+  </aside>
+</section>
 
-  <section class="stage" aria-labelledby="stage5">
-  <!-- ===================================================== -->
-  <h2 id="stage5"><span class="stage-label">Stage 5</span>v2: making it look right</h2>
+<section aria-labelledby="stage5">
+  <p class="part">Part 5</p>
+  <h2 id="stage5">Making it look right</h2>
 
-  <p>The first whole-body results worked, but looked rough. We fixed five specific problems:</p>
+  <p>
+    The first whole-body results worked, but honestly, they looked rough. For version 2 we went after five specific problems:
+  </p>
 
   <div class="table-wrap">
   <table>
@@ -279,9 +309,9 @@
   </table>
   </div>
 
-  <p>The walking clip also now transforms <strong>every person in frame</strong>, each with their own head and schedule.</p>
+  <p>The walking clip now also transforms <strong>every person in frame</strong>, each with their own head and schedule.</p>
 
-  <div class="stack">
+  <div class="grid-2 wide">
     <figure><video src="media/video/s5_man_to_wolf_v2.mp4" autoplay muted loop playsinline controls></video><figcaption>v2 man &rarr; wolf (first 45 s of the clip).</figcaption></figure>
     <figure><video src="media/video/s5_woman_to_lion_v2.mp4" autoplay muted loop playsinline controls></video><figcaption>v2 woman &rarr; lion (first 45 s).</figcaption></figure>
     <figure><video src="media/video/s5_walk_to_wolf_v2.mp4" autoplay muted loop playsinline controls></video><figcaption>v2 walk &rarr; wolf, everyone in frame (first 45 s).</figcaption></figure>
@@ -289,36 +319,37 @@
   </div>
 
   <p>
-    The extra quality cost speed: 10&ndash;12 fps rendering every frame (was 15&ndash;16), and 15&ndash;18 fps generating half the frames.
-    We also added a handheld <strong>jogging</strong> clip, the closest we could get to the proposal's runner. It exposed v2's worst
-    problems: the shirt pattern showed through the fur, and the fur read as a pasted texture.
+    The extra quality cost speed: 10&ndash;12 fps when rendering every frame (down from 15&ndash;16), and 15&ndash;18 fps when
+    generating half the frames. We also added a handheld <strong>jogging</strong> clip, the closest we could get to the runner from
+    our proposal. It exposed v2's worst problems: the shirt pattern showed through the fur, and the fur read as a pasted-on texture.
   </p>
-  </section>
+</section>
 
-  <section class="stage" aria-labelledby="stage6">
-  <!-- ===================================================== -->
-  <h2 id="stage6"><span class="stage-label">Stage 6</span>v3: example-based synthesis</h2>
+<section aria-labelledby="stage6">
+  <p class="part">Part 6</p>
+  <h2 id="stage6">Example-based synthesis</h2>
 
   <p>
-    We looked at how modern systems stylise video. Diffusion keyframes plus propagation (Rerender-A-Video, FRESCO, TokenFlow)
-    needed a GPU we didn't have at this point, so we built the CPU-friendly member of that family:
-    <strong>example-based synthesis with flow-guided propagation</strong> (EbSynth, Jamri&scaron;ka et al. 2019), which is also the propagation
-    stage inside Rerender-A-Video.
+    To fix the fur, we looked at how modern systems stylise video. Diffusion keyframes plus propagation (Rerender-A-Video, FRESCO,
+    TokenFlow) needed a GPU we didn't have at this point, so we built the CPU-friendly member of that family:
+    <strong>example-based synthesis with flow-guided propagation</strong> (EbSynth, Jamri&scaron;ka et al. 2019). It's also the
+    propagation stage inside Rerender-A-Video. Version 3 splits the job into three parts:
   </p>
   <ol>
     <li><strong>Structure from v2.</strong> Tracking, segmentation, the landmark morph and the fur schedule decide <em>where</em> the animal is. The v2 frame is used only as a guide, with body shading low-passed so clothing patterns disappear but lighting stays.</li>
-    <li><strong>Appearance from patches.</strong> The animal regions are rebuilt from 7&times;7 patches of the real animal photo with PatchMatch and weighted voting. The head keeps eyes, nose and ears; the body may only borrow neck, chest and ruff fur. Composited with Laplacian blending.</li>
-    <li><strong>Time from keyframes.</strong> The animal is synthesised only on every 6th frame. Frames in between come from flow-guided patch synthesis (edge, position and temporal guides), run forward and backward and blended per pixel.</li>
+    <li><strong>Appearance from patches.</strong> The animal regions are rebuilt from 7&times;7 patches of the real animal photo with PatchMatch and weighted voting. The head keeps eyes, nose and ears; the body may only borrow neck, chest and ruff fur. Everything is composited with Laplacian blending.</li>
+    <li><strong>Time from keyframes.</strong> The animal is synthesised only on every 6th frame. The frames in between come from flow-guided patch synthesis (edge, position and temporal guides), run forward and backward and blended per pixel.</li>
   </ol>
 
-  <figure>
+  <figure class="wide">
     <video src="media/video/s6_jog_compare.mp4" autoplay muted loop playsinline controls></video>
     <figcaption>Jogging clip, 2&times;2: input, synthesis on every frame, keyframes + flow warp, keyframes + patch propagation.</figcaption>
   </figure>
 
-  <div class="stack">
-    <figure><img src="media/img/s5_jog_v2.jpg" alt="v2 jogger strip" /><figcaption>v2: stripes show through, fur looks painted on.</figcaption></figure>
-    <figure><img src="media/img/s6_jog_wolf_v3.jpg" alt="v3 jogger strip" /><figcaption>v3: stripes gone, real fur patches.</figcaption></figure>
+  <figure class="wide"><img src="media/img/s5_jog_v2.jpg" alt="v2 jogger strip" /><figcaption>Before (v2): stripes show through, and the fur looks painted on.</figcaption></figure>
+  <figure class="wide"><img src="media/img/s6_jog_wolf_v3.jpg" alt="v3 jogger strip" /><figcaption>After (v3): stripes gone, real fur patches.</figcaption></figure>
+
+  <div class="grid-2 wide">
     <figure><video src="media/video/s6_man_to_wolf_v3.mp4" autoplay muted loop playsinline controls></video><figcaption>v3 man &rarr; wolf.</figcaption></figure>
     <figure><video src="media/video/s6_walk_to_wolf_v3.mp4" autoplay muted loop playsinline controls></video><figcaption>v3 walk &rarr; wolf.</figcaption></figure>
   </div>
@@ -335,62 +366,65 @@
   </table>
   </div>
 
-  <div class="callout">
-    <p><strong>What we learned.</strong> Keyframes + flow warp is 4&ndash;5&times; faster but ghosts (a double wolf head on the jog clip).
-    Patch propagation stays sharp and is <em>steadier</em> than synthesising every frame, but on a CPU it is only 1.0&ndash;1.4&times; faster:
-    here reuse buys coherence more than speed. And we hit the ceiling of the classical approach: the animal always has the
-    <strong>person's silhouette</strong>, and one front-facing photo can't show a head turned away. Changing the body's shape needed a generative model.</p>
-  </div>
-  </section>
+  <aside class="takeaway">
+    <p class="takeaway-label">The takeaway</p>
+    <p>Keyframes + flow warp is 4&ndash;5&times; faster but ghosts (we got a double wolf head on the jog clip). Patch propagation
+    stays sharp and is <em>steadier</em> than synthesising every frame, but on a CPU it's only 1.0&ndash;1.4&times; faster: here
+    reuse buys coherence more than speed. This is also where we hit the ceiling of the classical approach. The animal always has the
+    <strong>person's silhouette</strong>, and one front-facing photo can't show a head turned away. Changing the body's shape needed
+    a generative model.</p>
+  </aside>
+</section>
 
-  <section class="stage" aria-labelledby="stage7">
-  <!-- ===================================================== -->
-  <h2 id="stage7"><span class="stage-label">Stage 7</span>Going generative: video diffusion</h2>
+<section aria-labelledby="stage7">
+  <p class="part">Part 7</p>
+  <h2 id="stage7">Going generative</h2>
 
   <p>
-    In parallel, our teammates had built a full pipeline in our team repository, first classical and then generative, with access
-    to a multi-GPU server. From here the project builds on their work.
+    While all that was happening, other members of the team had been building a full pipeline in our team repository, first
+    classical and then generative, with access to a multi-GPU server. From here on, the project builds on their work.
   </p>
 
   <h3>The classical pipeline, scaled up</h3>
-  <p>The team repo's first version had five stages:</p>
-  <ol>
-    <li>SAM 2 person masks and a clean background plate (ProPainter).</li>
-    <li>Dense tracking (CoTracker / RAFT), Keypoint R-CNN pose, and a map from the human skeleton to a four-legged one.</li>
-    <li>Moving-least-squares / thin-plate-spline warps in 3 depth layers.</li>
-    <li>A staggered onset where fur spreads geodesically from a seed point.</li>
-    <li>Shadows, lighting and grain matching for compositing.</li>
-  </ol>
-  <p>Warping can bend a person, but it can't make a lion's body out of a runner's.</p>
+  <p>
+    The team repo's first version had five stages: SAM 2 person masks and a clean background plate (ProPainter); dense tracking
+    (CoTracker / RAFT), Keypoint R-CNN pose, and a map from the human skeleton to a four-legged one; moving-least-squares and
+    thin-plate-spline warps in 3 depth layers; a staggered onset where fur spreads geodesically from a seed point; and shadows,
+    lighting and grain matching for compositing. It ran into the same wall we did. Warping can bend a person, but it can't make a
+    lion's body out of a runner's.
+  </p>
 
   <h3>A purely generative try</h3>
   <p>
     A branch tried a fully generative pipeline through the paid Gemini API: a vision model plans the anatomy, an image model makes
-    hybrid keyframes at 25/50/75%, and a video model interpolates between them. Segments with visible jumps had to be detected
-    (a "pop ratio") and re-rolled, and every attempt cost money, so we moved to open models on the team's server.
+    hybrid keyframes at 25%, 50% and 75%, and a video model interpolates between them. Segments with visible jumps had to be
+    detected (a "pop ratio") and re-rolled, and every attempt cost money, so we moved to open models on the team's server.
   </p>
 
-  <h3>Wan2.1-VACE 14B with our own controls</h3>
-  <p>The final generative pipeline edits only the runner's region of a real beach clip with Wan2.1-VACE (14B parameters). It has four main controls:</p>
+  <h3>Wan2.1-VACE 14B, with our own controls</h3>
+  <p>
+    The final generative pipeline edits only the runner's region of a real beach clip with Wan2.1-VACE, a 14-billion-parameter
+    video model. We steer it with four controls:
+  </p>
   <ul>
     <li><strong>Keyframes</strong> from Qwen-Image-Edit, painted on the clean plate (human &rarr; part-animal &rarr; lion &rarr; back).</li>
     <li><strong>Latent anchoring</strong> pins the real frames at the start and end.</li>
     <li><strong>Chained segments:</strong> the clip is generated as 5 short segments between 6 anchors, joined at harmonised seams.</li>
     <li><strong>A morph envelope</strong> controls where and when the model is allowed to change pixels.</li>
   </ul>
-  <p>Most of the work was hunting failure modes:</p>
+  <p>Most of the work was hunting down strange failures:</p>
   <ul>
     <li><strong>The snap back.</strong> The lion snapped back to the runner around frame 40. The cause turned out to be an off-by-one in latent anchoring, not the conditioning.</li>
-    <li><strong>"Riders".</strong> The model invented a second person on the animal's back, because the animal phase left a blank, human-shaped hole. Filling that region with the clean plate took riders from 8/12 seeds to 0/12.</li>
+    <li><strong>"Riders".</strong> The model invented a second person on the animal's back, because the animal phase left a blank, human-shaped hole. Filling that region with the clean plate took riders from 8 of 12 seeds to 0 of 12.</li>
     <li><strong>Crumpling.</strong> An animal standing up in about 12 frames collapsed into a heap. An intermediate keyframe of the animal rearing, plus a slower envelope, fixed it.</li>
   </ul>
 
-  <figure>
+  <figure class="wide">
     <img src="media/img/s7_schedule_beach.jpg" alt="Beach morph strip" />
-    <figcaption>Runner &rarr; lion &rarr; runner as one continuous body. The three rows use the same seed with the morph scheduled early, centred and late, which shows the timing can be controlled.</figcaption>
+    <figcaption>Runner &rarr; lion &rarr; runner as one continuous body. The three rows use the same seed with the morph scheduled early, centred and late, which shows we can control the timing.</figcaption>
   </figure>
 
-  <div class="grid-2">
+  <div class="grid-2 wide">
     <figure>
       <video src="media/video/beach/beach_hero_720p.mp4" muted loop playsinline controls preload="metadata"></video>
       <figcaption>Native 720p beach showcase. The lion has visible paw motion; the identity changes still read as cuts.</figcaption>
@@ -400,19 +434,18 @@
       <figcaption>Wave 4 480p leader and 720p showcase side by side at half speed.</figcaption>
     </figure>
   </div>
+</section>
 
-  </section>
-
-  <section class="stage" aria-labelledby="stage8">
-  <!-- ===================================================== -->
-  <h2 id="stage8"><span class="stage-label">Stage 8</span>Reuse for speed, part 2: diffusion</h2>
+<section aria-labelledby="stage8">
+  <p class="part">Part 8</p>
+  <h2 id="stage8">Reuse for speed, part 2</h2>
 
   <p>
-    The proposal's question again, now on a 14B model. A 40-step render of the 49-frame beach clip took
-    <strong>258 s</strong> on one H100 (759 s with the original scripts, which reloaded the model and offloaded it to the CPU every time).
-    Every step is a full pass of the transformer, two with classifier-free guidance. So we asked: what earlier work can each pass reuse?
-    We wrote an experiment plan with six kinds of reuse (previous step, neighbouring frames, a cheap draft, the keyframes, the
-    previous attempt), and the team ran an extended version on the cluster.
+    Now back to the proposal's question, this time on a 14B model. A 40-step render of the 49-frame beach clip took
+    <strong>258 seconds</strong> on one H100 (759 s with the original scripts, which reloaded the model and offloaded it to the CPU
+    every time). Every denoising step is a full pass of the transformer, or two with classifier-free guidance. So we asked: what
+    earlier work can each pass reuse? We wrote an experiment plan with six kinds of reuse (the previous step, neighbouring frames, a
+    cheap draft, the keyframes, the previous attempt), and the team ran an extended version on the cluster.
   </p>
 
   <div class="table-wrap">
@@ -433,40 +466,44 @@
     <figcaption>Speedup vs. difference from the 40-step baseline for every variant.</figcaption>
   </figure>
 
-  <div class="callout">
-    <p><strong>Why reusing frames fails here, when it worked in Stage 4.</strong> Wan's video VAE packs 4 frames into one latent,
-    and the transformer reasons over latents, not frames. Generating half the frames halves the latents, so the model has fewer
-    "time steps" to carry out the transformation: it stays human, then morphs abruptly, and the onset moves from frame 7 to frame 12.
-    In a latent video model, saving frames means saving the model's unit of time. Reuse that keeps the latent timeline intact
-    (across denoising steps, and across independent segments) worked, and stacked to 12&times;.</p>
-  </div>
+  <aside class="takeaway">
+    <p class="takeaway-label">Why reusing frames failed this time</p>
+    <p>Skipping frames worked in Part 4, so why not here? Wan's video VAE packs 4 frames into one latent, and the transformer reasons
+    over latents, not frames. Generating half the frames halves the latents, so the model has fewer "time steps" to carry out the
+    transformation: it stays human, then morphs abruptly, and the onset moves from frame 7 to frame 12. In a latent video model,
+    saving frames means saving the model's unit of time. Reuse that keeps the latent timeline intact (across denoising steps, and
+    across independent segments) worked, and it stacked to 12&times;.</p>
+  </aside>
 
-  <p>Two more findings:</p>
+  <p>We found two more things worth knowing:</p>
   <ul>
-    <li><strong>Fast previews don't predict the best seed.</strong> Rankings of 24 seeds at 4 steps vs. 40 steps barely agree (Spearman &rho; &asymp; 0.06, top-3 overlap 0/3). Previews still often make <em>better</em> finals: the distilled model's prior causes fewer two-body failures.</li>
-    <li><strong>Upstream work matters too.</strong> On a football shot, diffusion got 17&times; faster, but end to end from a cold start was only 1.9&times;, because SAM 2, the clean plate and keyframes dominated. Running those stages in parallel cut a cold start from 351 s to 112 s, and with them cached, re-timing an existing morph takes under 40 s.</li>
+    <li><strong>Fast previews don't predict the best seed.</strong> Rankings of 24 seeds at 4 steps vs. 40 steps barely agree (Spearman &rho; &asymp; 0.06, top-3 overlap 0/3). Still, previews often make <em>better</em> finals: the distilled model's prior causes fewer two-body failures.</li>
+    <li><strong>The work before diffusion matters too.</strong> On a football shot, diffusion got 17&times; faster, but end to end from a cold start was only 1.9&times; faster, because SAM 2, the clean plate and the keyframes dominated. Running those stages in parallel cut a cold start from 351 s to 112 s, and with them cached, re-timing an existing morph takes under 40 s.</li>
   </ul>
 
   <figure>
     <img src="media/img/s8_interactive_speed.png" alt="Cold start and interactive re-morph timing" />
     <figcaption>Top: cold start, sequential vs. parallel. Bottom: changing the schedule or the species of an existing shot with the models already loaded.</figcaption>
   </figure>
-  </section>
+</section>
 
-  <section class="stage" aria-labelledby="stage9">
-  <!-- ===================================================== -->
-  <h2 id="stage9"><span class="stage-label">Stage 9</span>Football highlight reel</h2>
+<section aria-labelledby="stage9">
+  <p class="part">Part 9</p>
+  <h2 id="stage9">The football highlight reel</h2>
 
   <p>
-    With renders down to seconds, the team built a highlight reel: real college-football plays where the ball carrier turns into the
-    team's mascot (or the mascot turns into the player) inside a 5-second generated window, with the rest of the play untouched. Four shots made
-    the final cut: Washington (husky), Texas (longhorn), Penn State (mountain lion) and Cal (golden bear). The football shots
-    raised new problems: the husky faced the wrong way, riders came back, and the animal crumpled when standing up. Each was fixed with the plate fill and
-    rearing keyframes from Stage 7, and the faster 4-step recipe made it practical to try many seeds per shot.
+    With renders down to seconds, we could finally make something fun. The team built a highlight reel of real college-football
+    plays where the ball carrier turns into the team's mascot (or the mascot turns into the player) inside a 5-second generated
+    window, with the rest of the play untouched. Four shots made the final cut: Washington (husky), Texas (longhorn), Penn State
+    (mountain lion) and Cal (golden bear).
+  </p>
+  <p>
+    Football brought its own problems: the husky faced the wrong way, riders came back, and the animal crumpled when standing up. We
+    fixed each with the plate fill and rearing keyframes from Part 7, and the faster 4-step recipe made it practical to try many
+    seeds per shot. The full reel is <a href="#final-video">at the top of this post</a>; here are the four shots on their own.
   </p>
 
-  <h3>The four final shots</h3>
-  <div class="grid-2">
+  <div class="grid-2 wide">
     <figure class="clip">
       <video src="media/video/football/uw_hl1_720p.mp4" autoplay muted loop playsinline controls preload="metadata"></video>
       <p class="clip-missing" hidden>Clip not added yet: <code>media/video/football/uw_hl1_720p.mp4</code></p>
@@ -489,42 +526,36 @@
     </figure>
   </div>
 
-  <h3>The reel</h3>
-  <figure class="clip">
-    <video src="media/video/football/football_reel.mp4" muted playsinline controls preload="metadata"></video>
-    <p class="clip-missing" hidden>Reel not added yet: <code>media/video/football/football_reel.mp4</code></p>
-    <figcaption>The highlight reel cut (animatic with the finished shots).</figcaption>
-  </figure>
-
-  <figure>
+  <figure class="wide">
     <img src="media/img/s9_football_finals.jpg" alt="Frame strips of the four football final shots" />
     <figcaption>Frames from the four shots (Texas, Penn State, Washington, Cal), two candidate renders each. Numbers are frame indices.</figcaption>
   </figure>
-  </section>
+</section>
 
-  <section class="stage" aria-labelledby="stage10">
-  <!-- ===================================================== -->
-  <h2 id="stage10"><span class="stage-label">Stage 10</span>How do you grade a morph?</h2>
+<section aria-labelledby="stage10">
+  <p class="part">Part 10</p>
+  <h2 id="stage10">How do you grade a morph?</h2>
 
   <p>
-    "Looks cool" doesn't scale to hundreds of seeds, so the last stage was an evaluation framework that doesn't share our
-    method's blind spots. Every clip is split into fixed regions: the subject, the transition zone and the background. It is then
-    checked for six things: the background is preserved, the change is gradual, the timing matches the requested schedule, the
-    endpoints are right, nothing spills outside the region, and there is a single body.
+    "Looks cool" doesn't scale to hundreds of seeds. So the last piece was an evaluation framework that doesn't share our method's
+    blind spots. We split every clip into fixed regions (the subject, the transition zone and the background) and check six things:
+    the background is preserved, the change is gradual, the timing matches the requested schedule, the endpoints are right, nothing
+    spills outside the region, and there is a single body.
   </p>
 
-  <figure>
+  <figure class="wide">
     <img src="media/img/s10_metric_stress_matrix.png" alt="Metric stress test matrix" />
     <figcaption>Which metric catches which failure, over 34 blinded clips. Only the single-body check catches riders and cross-dissolves. CLIP rates riders as full animals and misses head-only morphs, and the VLM judge is position-biased.</figcaption>
   </figure>
 
   <p>
-    We then compared against off-the-shelf video editors (Lucy-Edit, Ditto, per-frame Qwen-Image-Edit, Wan2.2-VACE with and without our keyframes)
-    under the same conditions. None of the 72 baseline clips passed. Their failures are structural: whole-clip editors swap the
-    subject from frame 0 with no gradual change, per-frame editing has no temporal model, and one editor adds a second lion next to the runner.
+    Then we compared against off-the-shelf video editors (Lucy-Edit, Ditto, per-frame Qwen-Image-Edit, and Wan2.2-VACE with and
+    without our keyframes) under the same conditions. None of the 72 baseline clips passed. Their failures are structural:
+    whole-clip editors swap the subject from frame 0 with no gradual change, per-frame editing has no model of time, and one editor
+    adds a second lion next to the runner.
   </p>
 
-  <figure>
+  <figure class="wide">
     <img src="media/img/s10_baselines_beach.jpg" alt="Baselines on the beach clip" />
     <figcaption>Beach task, every baseline vs. ours (B5, bottom row).</figcaption>
   </figure>
@@ -534,36 +565,20 @@
     <figcaption>Failure modes per method.</figcaption>
   </figure>
 
-  <div class="callout warn">
-    <p><strong>Honest result.</strong> Our pipeline is the only one that passes the strict checks (beach: 3/4 seeds, 7/16 over 16 seeds).
-    Checking by hand corrects even that: one of those passes has a brief ghosted double, so 2/4 are clean. Automatic single-body
-    detection isn't reliable yet, so hand checks stay the final authority.</p>
-  </div>
-  </section>
+  <aside class="takeaway muted">
+    <p class="takeaway-label">An honest result</p>
+    <p>Ours is the only pipeline that passes the strict checks (beach: 3 of 4 seeds, and 7 of 16 over 16 seeds). Checking by hand
+    corrects even that: one of those passes has a brief ghosted double, so 2 of 4 are clean. Automatic single-body detection isn't
+    reliable yet, so for now a human still has the final say.</p>
+  </aside>
+</section>
 
-  <section class="closing" aria-labelledby="gifs">
-  <!-- ===================================================== -->
-  <h2 id="gifs">GIF gallery</h2>
-
-  <p>Every result above is also available as a GIF (input on the left, result on the right) for slides and phones. Click one to open the full file.</p>
-
-  <div class="grid-2">
-    <figure><a href="media/gif/woman_to_lion_v3.gif"><img src="media/gif/woman_to_lion_v3.gif" alt="Woman &rarr; lion, v3" loading="lazy" /></a><figcaption>Woman &rarr; lion, v3. <a href="media/gif/woman_to_lion_v3.gif">Open GIF</a></figcaption></figure>
-    <figure><a href="media/gif/man_to_wolf_v3.gif"><img src="media/gif/man_to_wolf_v3.gif" alt="Man &rarr; wolf, v3" loading="lazy" /></a><figcaption>Man &rarr; wolf, v3. <a href="media/gif/man_to_wolf_v3.gif">Open GIF</a></figcaption></figure>
-    <figure><a href="media/gif/walk_to_wolf_v3.gif"><img src="media/gif/walk_to_wolf_v3.gif" alt="Walk &rarr; wolf, v3" loading="lazy" /></a><figcaption>Walk &rarr; wolf, v3. <a href="media/gif/walk_to_wolf_v3.gif">Open GIF</a></figcaption></figure>
-    <figure><a href="media/gif/jogger_to_wolf_v3.gif"><img src="media/gif/jogger_to_wolf_v3.gif" alt="Jogger &rarr; wolf, v3" loading="lazy" /></a><figcaption>Jogger &rarr; wolf, v3. <a href="media/gif/jogger_to_wolf_v3.gif">Open GIF</a></figcaption></figure>
-    <figure><a href="media/gif/jog_propagation_compare.gif"><img src="media/gif/jog_propagation_compare.gif" alt="v3 jog: every frame vs. keyframes + flow warp vs. keyframes + propagation" loading="lazy" /></a><figcaption>v3 jog: every frame vs. keyframes + flow warp vs. keyframes + propagation. <a href="media/gif/jog_propagation_compare.gif">Open GIF</a></figcaption></figure>
-    <figure><a href="media/gif/woman_to_lion_full_body.gif"><img src="media/gif/woman_to_lion_full_body.gif" alt="Woman &rarr; lion, v2 whole body" loading="lazy" /></a><figcaption>Woman &rarr; lion, v2 whole body. <a href="media/gif/woman_to_lion_full_body.gif">Open GIF</a></figcaption></figure>
-    <figure><a href="media/gif/man_to_wolf_full_body.gif"><img src="media/gif/man_to_wolf_full_body.gif" alt="Man &rarr; wolf, v2 whole body" loading="lazy" /></a><figcaption>Man &rarr; wolf, v2 whole body. <a href="media/gif/man_to_wolf_full_body.gif">Open GIF</a></figcaption></figure>
-    <figure><a href="media/gif/walk_to_wolf_full_body.gif"><img src="media/gif/walk_to_wolf_full_body.gif" alt="Walk &rarr; wolf, v2 whole body" loading="lazy" /></a><figcaption>Walk &rarr; wolf, v2 whole body. <a href="media/gif/walk_to_wolf_full_body.gif">Open GIF</a></figcaption></figure>
-    <figure><a href="media/gif/jogger_to_wolf_full_body.gif"><img src="media/gif/jogger_to_wolf_full_body.gif" alt="Jogger &rarr; wolf, v2 whole body" loading="lazy" /></a><figcaption>Jogger &rarr; wolf, v2 whole body. <a href="media/gif/jogger_to_wolf_full_body.gif">Open GIF</a></figcaption></figure>
-    <figure><a href="media/gif/frame_generation_compare.gif"><img src="media/gif/frame_generation_compare.gif" alt="Render every frame vs. generated frames (Stage 4)" loading="lazy" /></a><figcaption>Render every frame vs. generated frames (Stage 4). <a href="media/gif/frame_generation_compare.gif">Open GIF</a></figcaption></figure>
-  </div>
-  </section>
-
-  <section class="closing" aria-labelledby="lessons">
-  <!-- ===================================================== -->
+<section aria-labelledby="lessons">
   <h2 id="lessons">What we learned</h2>
+
+  <p>
+    Looking back across both phases, here's how the proposal's "just reuse the last frame" idea held up:
+  </p>
 
   <div class="table-wrap">
   <table>
@@ -575,16 +590,45 @@
   </table>
   </div>
 
-  <ul>
-    <li>The proposal's intuition, "reuse the previous frame instead of starting from scratch", was right for <em>analysis</em> in every version. Reusing rendered pixels is only safe when the thing you reuse is the model's own unit of work.</li>
-    <li>Engineering beat cleverness early on: a fixed triangulation and a vectorised warp gave a 6&times; speedup before any reuse.</li>
-    <li>Classical methods hit a hard ceiling. The animal can't have a different silhouette from the person, and a single photo can't show a turned head. Generative models break through that ceiling but bring their own failure modes (riders, doubles, crumpling) that need new kinds of evaluation.</li>
-    <li>Measure what you care about. Off-the-shelf metrics (CLIP, VBench-style scores, a VLM judge) reward clips that change little. We had to build checks that look for a single body changing gradually and on time.</li>
-  </ul>
-  </section>
+  <p>
+    <strong>The intuition was right, for analysis.</strong> Reusing the previous frame's points, masks and background paid off in
+    every version we built. Reusing rendered pixels is only safe when the thing you reuse is the model's own unit of work.
+  </p>
+  <p>
+    <strong>Engineering beat cleverness early on.</strong> A fixed triangulation and a vectorised warp gave us a 6&times; speedup
+    before any reuse at all.
+  </p>
+  <p>
+    <strong>Classical methods have a hard ceiling.</strong> The animal can't have a different silhouette from the person, and a
+    single photo can't show a turned head. Generative models break through that ceiling but bring their own failure modes (riders,
+    doubles, crumpling), and those need new kinds of evaluation.
+  </p>
+  <p>
+    <strong>Measure what you care about.</strong> Off-the-shelf metrics (CLIP, VBench-style scores, a VLM judge) reward clips that
+    change little. We had to build checks that look for a single body changing gradually and on time.
+  </p>
+</section>
 
-  <section class="closing" aria-labelledby="credits">
-  <!-- ===================================================== -->
+<section aria-labelledby="gifs">
+  <h2 id="gifs">Bonus: GIF gallery</h2>
+
+  <p>Every result above is also available as a GIF (input on the left, result on the right) for slides and phones. Click one to open the full file.</p>
+
+  <div class="grid-2 wide">
+    <figure><a href="media/gif/woman_to_lion_v3.gif"><img src="media/gif/woman_to_lion_v3.gif" alt="Woman &rarr; lion, v3" loading="lazy" /></a><figcaption>Woman &rarr; lion, v3.</figcaption></figure>
+    <figure><a href="media/gif/man_to_wolf_v3.gif"><img src="media/gif/man_to_wolf_v3.gif" alt="Man &rarr; wolf, v3" loading="lazy" /></a><figcaption>Man &rarr; wolf, v3.</figcaption></figure>
+    <figure><a href="media/gif/walk_to_wolf_v3.gif"><img src="media/gif/walk_to_wolf_v3.gif" alt="Walk &rarr; wolf, v3" loading="lazy" /></a><figcaption>Walk &rarr; wolf, v3.</figcaption></figure>
+    <figure><a href="media/gif/jogger_to_wolf_v3.gif"><img src="media/gif/jogger_to_wolf_v3.gif" alt="Jogger &rarr; wolf, v3" loading="lazy" /></a><figcaption>Jogger &rarr; wolf, v3.</figcaption></figure>
+    <figure><a href="media/gif/jog_propagation_compare.gif"><img src="media/gif/jog_propagation_compare.gif" alt="v3 jog: every frame vs. keyframes + flow warp vs. keyframes + propagation" loading="lazy" /></a><figcaption>v3 jog: every frame vs. keyframes + flow warp vs. keyframes + propagation.</figcaption></figure>
+    <figure><a href="media/gif/woman_to_lion_full_body.gif"><img src="media/gif/woman_to_lion_full_body.gif" alt="Woman &rarr; lion, v2 whole body" loading="lazy" /></a><figcaption>Woman &rarr; lion, v2 whole body.</figcaption></figure>
+    <figure><a href="media/gif/man_to_wolf_full_body.gif"><img src="media/gif/man_to_wolf_full_body.gif" alt="Man &rarr; wolf, v2 whole body" loading="lazy" /></a><figcaption>Man &rarr; wolf, v2 whole body.</figcaption></figure>
+    <figure><a href="media/gif/walk_to_wolf_full_body.gif"><img src="media/gif/walk_to_wolf_full_body.gif" alt="Walk &rarr; wolf, v2 whole body" loading="lazy" /></a><figcaption>Walk &rarr; wolf, v2 whole body.</figcaption></figure>
+    <figure><a href="media/gif/jogger_to_wolf_full_body.gif"><img src="media/gif/jogger_to_wolf_full_body.gif" alt="Jogger &rarr; wolf, v2 whole body" loading="lazy" /></a><figcaption>Jogger &rarr; wolf, v2 whole body.</figcaption></figure>
+    <figure><a href="media/gif/frame_generation_compare.gif"><img src="media/gif/frame_generation_compare.gif" alt="Render every frame vs. generated frames (Part 4)" loading="lazy" /></a><figcaption>Render every frame vs. generated frames (Part 4).</figcaption></figure>
+  </div>
+</section>
+
+<section class="endnotes" aria-labelledby="credits">
   <h2 id="credits">Credits and references</h2>
 
   <h3>Footage and images</h3>
@@ -609,17 +653,18 @@
 
   <h3>Code</h3>
   <p>
-    The classical pipeline (Stages 1&ndash;6) is plain Python with OpenCV, MediaPipe and NumPy, and runs on a 4-core CPU. The generative pipeline,
-    speed study and evaluation (Stages 7&ndash;10) are in this repository: <a href="../scripts/">scripts/</a> (with
+    The classical pipeline (Parts 1&ndash;6) is plain Python with OpenCV, MediaPipe and NumPy, and runs on a 4-core CPU. The generative
+    pipeline, speed study and evaluation (Parts 7&ndash;10) are in this repository: <a href="../scripts/">scripts/</a> (with
     <a href="../scripts/football/">scripts/football/</a>, <a href="../scripts/speed/">scripts/speed/</a> and
     <a href="../scripts/eval_bench/">scripts/eval_bench/</a>), and the full write-ups are in <a href="../deliverables/README.md">deliverables/</a>.
   </p>
-  </section>
+</section>
 
-</main>
+</article>
 
 <footer>
-  CS180 Final Project &middot; Fall 2026
+  <p>Dynamic Animal Transformations &middot; CS180 Final Project &middot; Fall 2026</p>
+  <p>E Harrison, Pravin Rajah, Sebastian Vargas and Nishanth Alb Kairamkonda &middot; <a href="https://github.com/Sentientnapkin/180_final_project">Project repository</a></p>
 </footer>
 
 <script>
