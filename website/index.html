@@ -13,6 +13,7 @@
 
 <nav class="topbar">
   <a class="home" href="https://github.com/Sentientnapkin/180_final_project">CS180 Final Project</a>
+  <a href="#beach-showcase">Beach showcase</a>
   <a href="#contents">Contents</a>
 </nav>
 
@@ -30,7 +31,7 @@
 
 <figure class="wide clip" id="final-video">
   <video src="media/video/football/football_reel.mp4" muted playsinline controls preload="metadata"></video>
-  <p class="clip-missing" hidden>Reel not added yet: <code>media/video/football/football_reel.mp4</code></p>
+  <p class="clip-missing" hidden>Video couldn’t load. <a href="media/video/football/football_reel.mp4">Open the MP4</a>.</p>
   <figcaption>The final video: our football highlight reel. In each play the ball carrier turns into their team's mascot (or the mascot turns back into the player). <a href="#stage9">How we made it</a>.</figcaption>
 </figure>
 
@@ -433,31 +434,91 @@
   <p>
     The <a href="#beach-showcase">showcase clip</a> uses staggered timing across the body. Its original render passed all six checks in the
     <a href="https://github.com/Sentientnapkin/180_final_project/blob/main/deliverables/next_gen/ws_e1/WS_E1_REPORT.md#e3-stretch-stage-4-geodesic---j-3way-weights-s0-plus-s23">experiment report</a>.
-    The earlier finalists below show different trade-offs in the return, gait, and resolution.
   </p>
 
+  <h4>480p alternatives</h4>
   <div class="grid-2 wide">
     <figure>
-      <video src="media/video/beach/beach_round2_s11_480p.mp4" muted playsinline controls preload="metadata"></video>
-      <figcaption>Round 2 seed 11, 480p. The lion's tail lingers briefly as the runner returns.</figcaption>
+      <video src="media/video/beach/beach_blurred_s3_480p.mp4" muted playsinline controls preload="none"></video>
+      <figcaption><strong>Blurred motion guide, seed 3.</strong> A round trip with a more extended lion stride. It passed all six checks and stayed single-bodied in frame-by-frame review.</figcaption>
     </figure>
     <figure>
-      <video src="media/video/beach/beach_round2_s23_720p.mp4" muted playsinline controls preload="metadata"></video>
-      <figcaption>Round 2 seed 23, native 720p. It narrowly passed the audit gate at 720p, and the lion still shows some of the runner's hoodie.</figcaption>
+      <video src="media/video/beach/beach_staggered_025_s0_480p.mp4" muted playsinline controls preload="none"></video>
+      <figcaption><strong>Stronger staggered timing, seed 0.</strong> The head leads the transition, and the hoodie remains visible on the lion for a few frames.</figcaption>
     </figure>
     <figure>
-      <video src="media/video/beach/beach_wave4_s1_480p.mp4" muted playsinline controls preload="metadata"></video>
-      <figcaption>Wave 4 seed 1, 480p. The top-ranked eligible Wave 4 result has a brief smear going into the lion and an abrupt return.</figcaption>
-    </figure>
-    <figure>
-      <video src="media/video/beach/beach_hero_720p.mp4" muted playsinline controls preload="metadata"></video>
-      <figcaption>Wave 4 seed 3, native 720p. The lion has visible paw motion, and the return reads as a cut.</figcaption>
-    </figure>
-    <figure>
-      <video src="media/video/beach/beach_480_vs_720.mp4" muted playsinline controls preload="metadata"></video>
-      <figcaption>Wave 4 seed 1 at 480p and seed 3 at 720p, side by side at half speed.</figcaption>
+      <video src="media/video/beach/beach_blurred_s0_480p.mp4" muted playsinline controls preload="none"></video>
+      <figcaption><strong>Blurred motion guide, seed 0.</strong> Another single-body round trip that passed all six checks.</figcaption>
     </figure>
   </div>
+
+  <h4>Native 720p alternatives</h4>
+  <div class="grid-2 wide">
+    <figure>
+      <video src="media/video/beach/beach_wider_margin_s6_720p.mp4" muted playsinline controls preload="none"></video>
+      <figcaption><strong>Wider edit region, seed 6.</strong> Passed the strict checks and showed a single body in visual review.</figcaption>
+    </figure>
+    <figure>
+      <video src="media/video/beach/beach_wider_margin_locks_s1_720p.mp4" muted playsinline controls preload="none"></video>
+      <figcaption><strong>Wider edit region with matched locks, seed 1.</strong> A second native 720p pass that showed a single body in visual review.</figcaption>
+    </figure>
+    <figure>
+      <video src="media/video/beach/beach_round2_s23_720p.mp4" muted playsinline controls preload="none"></video>
+      <figcaption>Round 2 seed 23, native 720p. It narrowly passed the audit gate at 720p, and the lion still shows some of the runner's hoodie.</figcaption>
+    </figure>
+  </div>
+
+  <details>
+    <summary>Earlier finalists and half-speed comparison</summary>
+    <div class="grid-2 wide">
+      <figure>
+        <video src="media/video/beach/beach_wave4a_b_s11_480p.mp4" muted playsinline controls preload="none"></video>
+        <figcaption><strong>Wave 4A, B seed 11.</strong> Visible progression in both directions, with a brief smear as the runner returns.</figcaption>
+      </figure>
+      <figure>
+        <video src="media/video/beach/beach_wave4a_a_s0_480p.mp4" muted playsinline controls preload="none"></video>
+        <figcaption><strong>Wave 4A, A seed 0.</strong> A longer forward transition with the head changing before the legs finish.</figcaption>
+      </figure>
+      <figure>
+        <video src="media/video/beach/beach_frontier_return_s42_480p.mp4" muted playsinline controls preload="none"></video>
+        <figcaption><strong>Frontier Round 1, return seed 42.</strong> The strongest return in that round’s paired review.</figcaption>
+      </figure>
+      <figure>
+        <video src="media/video/beach/beach_frontier_outbound_s0_480p.mp4" muted playsinline controls preload="none"></video>
+        <figcaption><strong>Frontier Round 1, outbound seed 0.</strong> The strongest forward transition in that round’s paired review.</figcaption>
+      </figure>
+      <figure>
+        <video src="media/video/beach/beach_round2_s11_480p.mp4" muted playsinline controls preload="none"></video>
+        <figcaption>Round 2 seed 11, 480p. The lion's tail lingers briefly as the runner returns.</figcaption>
+      </figure>
+      <figure>
+        <video src="media/video/beach/beach_wave4_s1_480p.mp4" muted playsinline controls preload="none"></video>
+        <figcaption>Wave 4 seed 1, 480p. The top-ranked eligible Wave 4 result has a brief smear going into the lion and an abrupt return.</figcaption>
+      </figure>
+      <figure>
+        <video src="media/video/beach/beach_hero_720p.mp4" muted playsinline controls preload="none"></video>
+        <figcaption>Wave 4 seed 3, native 720p. The lion has visible paw motion, and the return reads as a cut.</figcaption>
+      </figure>
+      <figure>
+        <video src="media/video/beach/beach_480_vs_720.mp4" muted playsinline controls preload="none"></video>
+        <figcaption>Wave 4 seed 1 at 480p and seed 3 at 720p, side by side at half speed.</figcaption>
+      </figure>
+    </div>
+  </details>
+
+  <details>
+    <summary>Lion gait studies</summary>
+    <div class="grid-2 wide">
+      <figure>
+        <video src="media/video/beach/beach_lion_sparse_anchor_480p.mp4" muted playsinline controls preload="none"></video>
+        <figcaption><strong>Sparse-anchor lion.</strong> Lion-only reference with clear paw contact and wet-sand reflections.</figcaption>
+      </figure>
+      <figure>
+        <video src="media/video/beach/beach_lion_backlit_480p.mp4" muted playsinline controls preload="none"></video>
+        <figcaption><strong>Backlit lion.</strong> Lion-only lighting alternative with a more defined mane.</figcaption>
+      </figure>
+    </div>
+  </details>
 </section>
 
 <section aria-labelledby="stage8">
@@ -530,22 +591,22 @@
   <div class="grid-2 wide">
     <figure class="clip">
       <video src="media/video/football/uw_hl1_720p.mp4" autoplay muted loop playsinline controls preload="metadata"></video>
-      <p class="clip-missing" hidden>Clip not added yet: <code>media/video/football/uw_hl1_720p.mp4</code></p>
-      <figcaption>Washington: husky &rarr; Ross (animal &rarr; player).</figcaption>
+      <p class="clip-missing" hidden>Video couldn’t load. <a href="media/video/football/uw_hl1_720p.mp4">Open the MP4</a>.</p>
+      <figcaption>Washington &middot; player &rarr; husky.</figcaption>
     </figure>
     <figure class="clip">
       <video src="media/video/football/tex_hl1_720p.mp4" autoplay muted loop playsinline controls preload="metadata"></video>
-      <p class="clip-missing" hidden>Clip not added yet: <code>media/video/football/tex_hl1_720p.mp4</code></p>
+      <p class="clip-missing" hidden>Video couldn’t load. <a href="media/video/football/tex_hl1_720p.mp4">Open the MP4</a>.</p>
       <figcaption>Texas: longhorn &rarr; player (animal &rarr; player).</figcaption>
     </figure>
     <figure class="clip">
       <video src="media/video/football/psu_hl1_720p.mp4" autoplay muted loop playsinline controls preload="metadata"></video>
-      <p class="clip-missing" hidden>Clip not added yet: <code>media/video/football/psu_hl1_720p.mp4</code></p>
+      <p class="clip-missing" hidden>Video couldn’t load. <a href="media/video/football/psu_hl1_720p.mp4">Open the MP4</a>.</p>
       <figcaption>Penn State: player &rarr; mountain lion.</figcaption>
     </figure>
     <figure class="clip">
       <video src="media/video/football/cal_hl1_720p.mp4" autoplay muted loop playsinline controls preload="metadata"></video>
-      <p class="clip-missing" hidden>Clip not added yet: <code>media/video/football/cal_hl1_720p.mp4</code></p>
+      <p class="clip-missing" hidden>Video couldn’t load. <a href="media/video/football/cal_hl1_720p.mp4">Open the MP4</a>.</p>
       <figcaption>Cal: player &rarr; golden bear (hero shot).</figcaption>
     </figure>
   </div>
@@ -692,10 +753,13 @@
 </footer>
 
 <script>
-{ // Hide football players whose clip isn't in the folder yet, and show which file is missing.
-  for (const v of document.querySelectorAll('figure.clip video')) {
-    v.addEventListener('error', () => { v.hidden = true; v.parentElement.querySelector('.clip-missing').hidden = false; });
-  }
+for (const video of document.querySelectorAll('figure.clip video')) {
+  const fallback = video.parentElement.querySelector('.clip-missing');
+  if (!fallback) continue;
+  video.addEventListener('error', () => {
+    video.hidden = true;
+    fallback.hidden = false;
+  });
 }
 </script>
 </body>

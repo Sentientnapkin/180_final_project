@@ -61,19 +61,83 @@ For the measured Cal football shot, the distilled renderer was 17.1× faster aft
 ### Beach finalists
 
 <details>
-<summary>Play the five comparison clips</summary>
+<summary>480p alternatives</summary>
+
+**Blurred motion guide, seed 3**
+
+https://github.com/user-attachments/assets/06144e45-ed6b-4f98-a6f4-7fe3760a9090
+
+A round trip with a more extended lion stride. It passed all six checks and stayed single-bodied in frame-by-frame review.
+
+**Stronger staggered timing, seed 0**
+
+https://github.com/user-attachments/assets/16677cef-e7b2-4f8c-98c3-6566ca40630a
+
+The head leads the transition, and the hoodie remains visible on the lion for a few frames.
+
+**Blurred motion guide, seed 0**
+
+https://github.com/user-attachments/assets/386534e0-be45-47cd-a4fb-47f7dcc923bc
+
+Another single-body round trip that passed all six checks.
+
+</details>
+
+<details>
+<summary>Native 720p alternatives</summary>
+
+**Wider edit region, seed 6**
+
+https://github.com/user-attachments/assets/ecdf22b1-1076-4204-b408-62c93f1d1936
+
+Passed the strict checks and showed a single body in visual review.
+
+**Wider edit region with matched locks, seed 1**
+
+https://github.com/user-attachments/assets/aa0261c5-950a-4b4e-9f19-ecb8ab49f25a
+
+A second native 720p pass that showed a single body in visual review.
+
+**Round 2 seed 23, native 720p**
+
+https://github.com/user-attachments/assets/820550d8-f683-49e5-bfb8-bdae2c0c090c
+
+It narrowly passed the earlier 720p audit, with a hoodie still visible on the lion.
+
+</details>
+
+<details>
+<summary>Earlier finalists</summary>
+
+**Wave 4A, B seed 11**
+
+https://github.com/user-attachments/assets/a603d872-3f5f-43f6-94d0-a1e91644acb0
+
+Visible progression in both directions, with a brief smear as the runner returns.
+
+**Wave 4A, A seed 0**
+
+https://github.com/user-attachments/assets/80025a74-493a-4b97-95d1-0411cc9af049
+
+A longer forward transition with the head changing before the legs finish.
+
+**Frontier Round 1, return seed 42**
+
+https://github.com/user-attachments/assets/f99cf040-0b1e-4fd3-b530-acb1154a250f
+
+The strongest return in that round’s paired review.
+
+**Frontier Round 1, outbound seed 0**
+
+https://github.com/user-attachments/assets/54e6ded8-05f6-47da-ade3-6d793876dd23
+
+The strongest forward transition in that round’s paired review.
 
 **Round 2 seed 11, 480p**
 
 https://github.com/user-attachments/assets/ae581276-9625-465a-99d4-995950330cf4
 
 The lion’s tail lingers briefly on the return.
-
-**Round 2 seed 23, native 720p**
-
-https://github.com/user-attachments/assets/820550d8-f683-49e5-bfb8-bdae2c0c090c
-
-The only native 720p seed in the audit to pass its strict gate at 720p. The hoodie still shows on the lion.
 
 **Wave 4 seed 1, 480p**
 
@@ -92,6 +156,23 @@ The earlier showcase with visible paw motion, an overlapping runner on entry, an
 https://github.com/user-attachments/assets/e34c0f17-a207-4715-b64c-795f64727c53
 
 The Wave 4 seed 1 and seed 3 clips side by side.
+
+</details>
+
+<details>
+<summary>Lion gait studies</summary>
+
+**Sparse-anchor lion**
+
+https://github.com/user-attachments/assets/93a73719-84ec-48d9-806b-9cb89ce4d778
+
+Lion-only reference with clear paw contact and wet-sand reflections.
+
+**Backlit lion**
+
+https://github.com/user-attachments/assets/5157b48a-f304-4fcb-9354-2df66bbc14e1
+
+Lion-only lighting alternative with a more defined mane.
 
 </details>
 
@@ -114,7 +195,7 @@ https://github.com/user-attachments/assets/d464e50e-a3a8-45f5-9b37-dbafa9c88905
 
 https://github.com/user-attachments/assets/4da8c55a-b355-4e9d-baae-43c15853253a
 
-**Washington · husky to player**
+**Washington · player to husky**
 
 https://github.com/user-attachments/assets/e671b100-cdd4-49d1-b699-d66291db3e08
 
