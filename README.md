@@ -6,9 +6,9 @@
 
 ## Beach showcase
 
-https://github.com/user-attachments/assets/ae581276-9625-465a-99d4-995950330cf4
+https://github.com/user-attachments/assets/aa3f435d-b15b-4fad-85c7-2e3267531339
 
-Round 2 seed 11 is the cleanest beach render in the visual review. The runner’s head changes first, followed by the body, and the lion’s tail lingers briefly on the return. [Original MP4](website/media/video/beach/beach_round2_s11_480p.mp4) · [Other finalists](#beach-finalists) · [Evaluation](deliverables/eval/FOOTBALL_FINALS.md#beach-720p-audit-no-new-renders)
+The runner’s head changes first and the body follows. This is clip 01 from the beach review, upscaled from 480p to 720p. [720p MP4](website/media/video/beach/beach_staggered_s0_720p.mp4) · [Other finalists](#beach-finalists) · [Evaluation](deliverables/next_gen/ws_e1/WS_E1_REPORT.md#e3-stretch-stage-4-geodesic---j-3way-weights-s0-plus-s23)
 
 ## Overview
 
@@ -61,7 +61,13 @@ For the measured Cal football shot, the distilled renderer was 17.1× faster aft
 ### Beach finalists
 
 <details>
-<summary>Play the four comparison clips</summary>
+<summary>Play the five comparison clips</summary>
+
+**Round 2 seed 11, 480p**
+
+https://github.com/user-attachments/assets/ae581276-9625-465a-99d4-995950330cf4
+
+The lion’s tail lingers briefly on the return.
 
 **Round 2 seed 23, native 720p**
 
